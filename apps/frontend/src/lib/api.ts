@@ -5,6 +5,7 @@ import {
   PaymentTimelineEvent,
 } from "@/components/dashboard/dashboard-types";
 import { fromRawUsdc } from "@/lib/usdc";
+import type { ApiPaymentLink, ApiPaymentLinkPlan } from "@/lib/payment-links";
 import type { ApiOrganizationMember } from "@/lib/team-roles";
 
 export const ORBIT_API_URL =
@@ -513,4 +514,56 @@ export async function removeOrganizationMember(organizationId: string, walletAdd
     { method: "DELETE" },
     "Failed to remove member"
   );
+}
+
+// ---------------------------------------------------------------------------
+// Payment links (apps/backend/payment-links.js)
+// ---------------------------------------------------------------------------
+
+export type { ApiPaymentLink, ApiPaymentLinkPlan } from "@/lib/payment-links";
+
+export interface CreatePaymentLinkInput {
+  plan_id: string;
+  title: string;
+  headline: string | null;
+  logo_url: string | null;
+  terms_url: string | null;
+  cta_text: string;
+  accent_color: string;
+  redirect_url: string | null;
+  collect_email: boolean;
+  collect_discord: boolean;
+}
+
+export async function fetchPaymentLinks(signal?: AbortSignal): Promise<ApiPaymentLink[]> {
+  const res = await fetch(new URL("/payment-links", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ links?: ApiPaymentLink[] }>(res, "Failed to load payment links");
+  return data.links || [];
+}
+
+export async function fetchPaymentLinkPlans(signal?: AbortSignal): Promise<ApiPaymentLinkPlan[]> {
+  const res = await fetch(new URL("/payment-links/plans", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ plans?: ApiPaymentLinkPlan[] }>(
+    res,
+    "Unable to load merchant plans. Connect a valid merchant API key."
+  );
+  return data.plans || [];
+}
+
+export async function createPaymentLink(input: CreatePaymentLinkInput): Promise<ApiPaymentLink> {
+  const res = await fetch(new URL("/payment-links", ORBIT_API_URL).toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleResponse<{ link: ApiPaymentLink }>(res, "Unable to save payment link");
+  return data.link;
 }
