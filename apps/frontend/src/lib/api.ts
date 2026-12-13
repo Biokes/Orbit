@@ -5,6 +5,7 @@ import {
   PaymentTimelineEvent,
 } from "@/components/dashboard/dashboard-types";
 import { fromRawUsdc } from "@/lib/usdc";
+import type { ApiOrganizationMember } from "@/lib/team-roles";
 
 export const ORBIT_API_URL =
   process.env.NEXT_PUBLIC_ORBIT_API_URL || "http://localhost:3001";
@@ -406,3 +407,110 @@ export async function updateMerchantBrandProfile(patch: Record<string, unknown>)
   return handleResponse(res, "Failed to save brand profile");
 }
 
+
+// ---------------------------------------------------------------------------
+// Organizations and team members (apps/backend/organizations.js)
+// ---------------------------------------------------------------------------
+
+export interface ApiOrganization {
+  id: string;
+  merchant_id: string;
+  name: string;
+  slug: string;
+  created_at: string;
+}
+
+export type { ApiOrganizationMember } from "@/lib/team-roles";
+/** Error carrying the HTTP status, so callers can tell a 403 from an outage. */
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
+async function organizationRequest<T>(
+  path: string,
+  init: RequestInit,
+  fallbackError: string
+): Promise<T> {
+  const res = await fetch(new URL(path, ORBIT_API_URL).toString(), {
+    ...init,
+    headers: merchantRequestHeaders(),
+  });
+  if (!res.ok) {
+    let message = `${fallbackError} (${res.status} ${res.statusText})`;
+    try {
+      const body = await res.json();
+      if (body && typeof body.error === "string") message = body.error;
+    } catch {
+      // keep the fallback message
+    }
+    throw new ApiRequestError(message, res.status);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+export async function fetchOrganizations(signal?: AbortSignal): Promise<ApiOrganization[]> {
+  const data = await organizationRequest<{ organizations?: ApiOrganization[] }>(
+    "/organizations",
+    { method: "GET", signal },
+    "Failed to load organizations"
+  );
+  return data.organizations || [];
+}
+
+export async function createOrganization(input: { name: string; slug: string }): Promise<ApiOrganization> {
+  const data = await organizationRequest<{ organization: ApiOrganization }>(
+    "/organizations",
+    { method: "POST", body: JSON.stringify(input) },
+    "Failed to create organization"
+  );
+  return data.organization;
+}
+
+export async function fetchOrganizationMembers(
+  organizationId: string,
+  signal?: AbortSignal
+): Promise<ApiOrganizationMember[]> {
+  const data = await organizationRequest<{ members?: ApiOrganizationMember[] }>(
+    `/organizations/${encodeURIComponent(organizationId)}/members`,
+    { method: "GET", signal },
+    "Failed to load team members"
+  );
+  return data.members || [];
+}
+
+export async function addOrganizationMember(
+  organizationId: string,
+  input: { wallet_address: string; role: string }
+): Promise<ApiOrganizationMember> {
+  const data = await organizationRequest<{ member: ApiOrganizationMember }>(
+    `/organizations/${encodeURIComponent(organizationId)}/members`,
+    { method: "POST", body: JSON.stringify(input) },
+    "Failed to invite member"
+  );
+  return data.member;
+}
+
+export async function updateOrganizationMemberRole(
+  organizationId: string,
+  walletAddress: string,
+  role: string
+): Promise<ApiOrganizationMember> {
+  const data = await organizationRequest<{ member: ApiOrganizationMember }>(
+    `/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(walletAddress)}`,
+    { method: "PATCH", body: JSON.stringify({ role }) },
+    "Failed to change role"
+  );
+  return data.member;
+}
+
+export async function removeOrganizationMember(organizationId: string, walletAddress: string): Promise<void> {
+  await organizationRequest<void>(
+    `/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(walletAddress)}`,
+    { method: "DELETE" },
+    "Failed to remove member"
+  );
+}
