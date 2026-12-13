@@ -14,6 +14,8 @@ The widget configures only these tree-shakeable modules from Stellar Wallets Kit
 
 The selected wallet is persisted in `localStorage`. Use `allowedWallets` to expose a subset.
 
+When the wallet picker opens, the widget probes injected browser extensions (Freighter via `window.freighterApi` and xBull via `window.xbull` or `window.xBullSDK`) within 300ms. Detected wallets are badged **Installed**, moved to the top of the list, and, when exactly one supported wallet is found, offered as a one-click "Quick connect" CTA. If no extension is detected, the standard wallet list renders unchanged.
+
 ## Setup
 
 ```bash
@@ -54,6 +56,10 @@ VITE_STELLAR_NETWORK_PASSPHRASE=Test SDF Network ; September 2015
 | `termsUrl` | — | Link target for "Terms of Service" inside the consent checkbox. Plain text if omitted. |
 | `privacyUrl` | — | Link target for "Privacy Policy" inside the consent checkbox. Omitted from the sentence entirely if not set. |
 | `requireConsent` | `false` | When `true`, renders a mandatory legal disclosure checkbox and disables every wallet-connection and subscribe button until it is checked. |
+| `sandbox` | `false` | #355: run a simulated checkout with an in-memory wallet and no network access. Shows a developer toolbar to choose the outcome (instant success, insufficient balance, user rejected, network timeout) and the confirmation delay (none, 500ms, 2s). See [Sandbox mode](#sandbox-mode). |
+| `onSuccess` | - | Called with `{ vaultId, planId, txHash, sandbox }` (plus `subscriptionId` and metadata for live checkouts). |
+| `onError` | - | #355: called with `{ code, message }` when a subscription fails. |
+| `onClose` | - | #355: called when the customer closes or cancels checkout. |
 
 ```jsx
 <OrbitCheckout
@@ -67,13 +73,36 @@ The allowance covers 12 billing cycles and expires after those cycles plus a led
 
 Before signatures, the widget simulates the USDC `approve` and Orbit `create_vault` transactions, reads USDC/XLM balances, and displays estimated fees. In-flight hashes are backed up in local storage and can be checked again after a refresh or a long network delay.
 
-## Coupon codes (#222)
+## Promo codes (#222, #299)
 
-A collapsible "Have a coupon code?" link reveals a code input and an Apply button. Applying calls the public `POST /coupons/validate` endpoint (`{ plan_id, code }`, no API key required) and, on a `{ valid: true, ... }` response, replaces the price with a struck-through original amount, the discounted amount, and a "N% OFF applied" pill computed from the returned `savings`/`original_amount`. The validated, server-normalized `code` is sent back as `coupon_code` in the `POST /subscriptions` payload, which the backend redeems atomically via `redeem_coupon_subscription` (see `apps/backend/coupons.js`).
+A collapsible "Have a promo code?" link reveals a code input and an Apply button. Applying calls the public `POST /api/promo/validate` endpoint (`{ plan_id, code }`, no API key required; `POST /coupons/validate` is the same check). The logic lives in `src/promo.js` and is unit-tested in `test/promo.test.js`.
 
-**This discounts the checkout price quote and the subscription record only.** The backend marks these subscriptions `pending_promo` with `promotion_onchain_verified: false` - the Stellar vault `approve`/`create_vault` transactions the widget asks the customer to sign still authorize the plan's full on-chain amount (`plan.usdc_amount`), because the current contract has no compatible promo-vault terms (`onchain_enforcement: 'requires-compatible-vault'` in the validate response). Do not wire `appliedCoupon.discounted_amount` into `soroban.js`'s `authorizePlan`/`preflightPlan` calls without first confirming the deployed contract actually enforces it - otherwise the signed authorization would silently diverge from what's displayed.
+**Errors stay specific and keep the form.** The API returns a `reason` for every refusal, and the widget shows a matching message under the input without clearing what was typed:
 
-A coupon is cleared automatically if the selected plan changes (switching presets, a fresh `planId`/`planData`), since a code validated for one plan is not valid for another.
+| `reason` | Message |
+|---|---|
+| `invalid` | This promo code is not valid. |
+| `expired` | This promo code has expired. |
+| `exhausted` | This promo code has reached its redemption limit. |
+| `not_applicable` | This promo code cannot be applied to this plan. |
+| `network` | Could not check this promo code. Check your connection and try again. |
+
+A malformed code is rejected before any request. A quote whose `expires_at` has already passed is refused locally, even if the server accepted it.
+
+**Price display.** A valid code strikes through the regular price and shows the discounted price, with a badge such as `-50% for the first 3 months`. Below that, a note shows the regular price that follows and the exact allowance the subscriber is about to approve.
+
+**Authorization matches the discounted schedule.** An Orbit vault pulls exactly `amount_per_interval` every cycle, so a single vault cannot charge a discounted price and then the regular one. With a promo, `promoAuthorization()` therefore:
+
+- creates the vault at the discounted per-cycle amount, and
+- authorizes only the promotional cycles: the promo's `duration_months` converted to the plan interval, at least one.
+
+The `approve` allowance the subscriber signs in Freighter is exactly `discounted amount × promotional cycles`. For example, 20 USDC → 10 USDC for 3 monthly cycles authorizes 30 USDC, not 240. Fiat-priced plans discount their USDC amount proportionally. Without a promo, nothing changes: the plan amount for 12 cycles. All three paths use these parameters: standard, smart-wallet/atomic, and swap.
+
+When the promotion ends, the allowance is used up, so the next pull asks the subscriber to approve the regular price through the existing recovery/re-authorization flow. The widget states this before they sign. The authorization they sign therefore never exceeds what the checkout displays.
+
+The validated, server-normalized `code` is sent back as `coupon_code` in the `POST /subscriptions` payload, which the backend redeems atomically via `redeem_coupon_subscription` (see `apps/backend/coupons.js`).
+
+A promo code is cleared automatically if the selected plan changes (switching presets, a fresh `planId`/`planData`), since a code validated for one plan is not valid for another.
 
 ## Lifecycle events
 
@@ -211,3 +240,14 @@ So there is currently no Stellar-capable Allbridge surface that can legally be e
 **Handshake resume:** opening the modal immediately starts polling the connected address's Horizon account (`fetchPayWithBalances`, the same helper the "Pay with" selector uses) every 6 seconds for up to 30 minutes, the same start/poll/stop shape `mobileHandover.js` uses for the QR handover session. The watch keeps running if the modal is closed ("Keep watching in the background"). Once the USDC balance rises above what it was before bridging, the widget stops watching, refreshes the "Pay with" balances, dispatches `orbit:bridge_funds_arrived`, and surfaces a "ready to continue" banner - the checkout flow resumes on its own up to that point. **The final signature is still a manual click**: this widget never auto-fires a wallet signing prompt without a fresh user gesture (the same rule the consent and coupon features above rely on), so the customer still clicks Subscribe & Approve themselves once their bridged funds have landed.
 
 Run `npm test` (unit tests) and `npm run build` for this package. Handover approval requires a real wallet transaction; offline/demo states cannot mark a session confirmed.
+
+## Sandbox mode
+
+`<OrbitCheckout sandbox />` runs the full checkout UI without a Freighter extension, a funded testnet account, or any network call. It is meant for local development and automated Cypress or Playwright tests.
+
+- The wallet is an in-memory stand-in that mirrors Freighter's `isConnected`, `getAddress` and `signTransaction` return shapes, and also exposes `getPublicKey`.
+- Outcomes are simulated. `signTransaction` never produces a valid Stellar envelope, so nothing signed in sandbox mode can be submitted.
+- Successful payloads carry a simulated `vaultId` and a 64-character mock `txHash`, with `sandbox: true`.
+- The sandbox path makes no `fetch`, Horizon or Soroban RPC calls, and the balance and USDC readiness checks are skipped.
+
+Use `sandbox={import.meta.env.DEV}` to keep it out of production builds.

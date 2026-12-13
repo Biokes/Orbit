@@ -61,6 +61,40 @@ fn test_allowance_handshake_and_pull() {
     assert_eq!(token_client.balance(&user), 71_0000000);
 }
 
+#[test]
+fn test_vault_pulls_the_asset_configured_at_creation() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let configured_token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let unrelated_token = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+    let configured_client = TokenClient::new(&env, &configured_token);
+    let unrelated_client = TokenClient::new(&env, &unrelated_token);
+    let configured_admin = StellarAssetClient::new(&env, &configured_token);
+    let unrelated_admin = StellarAssetClient::new(&env, &unrelated_token);
+
+    configured_admin.mint(&user, &100);
+    unrelated_admin.mint(&user, &100);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit_client = OrbitContractClient::new(&env, &contract_id);
+    configured_client.approve(&user, &orbit_client.address, &40, &2000000);
+    orbit_client.create_vault(&user, &merchant, &configured_token, &40, &100);
+    orbit_client.pull_funds(&user, &merchant);
+
+    assert_eq!(configured_client.balance(&merchant), 40);
+    assert_eq!(configured_client.balance(&user), 60);
+    assert_eq!(unrelated_client.balance(&merchant), 0);
+    assert_eq!(unrelated_client.balance(&user), 100);
+}
+
 // ----------------------------------------------------------------------------
 // ISSUE #1: INPUT VALIDATION IN CREATE_VAULT
 // ----------------------------------------------------------------------------
@@ -323,14 +357,17 @@ fn test_batch_disburse_pays_every_recipient_correct_amount() {
     splits.push_back(PaymentSplit {
         recipient: recipient_1.clone(),
         amount: 10_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: recipient_2.clone(),
         amount: 20_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: recipient_3.clone(),
         amount: 30_0000000,
+        token: token_address.clone(),
     });
 
     orbit_client.batch_disburse(&sender, &token_address, &splits);
@@ -369,10 +406,12 @@ fn test_batch_disburse_reverts_fully_when_transfer_fails() {
     splits.push_back(PaymentSplit {
         recipient: recipient_1.clone(),
         amount: 20_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: recipient_2.clone(),
         amount: 20_0000000,
+        token: token_address.clone(),
     });
 
     let res = orbit_client.try_batch_disburse(&sender, &token_address, &splits);
@@ -584,10 +623,12 @@ fn test_batch_disburse_fails_when_split_amount_zero_and_no_recipient_paid() {
     splits.push_back(PaymentSplit {
         recipient: recipient_1.clone(),
         amount: 25_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: recipient_2.clone(),
         amount: 0,
+        token: token_address.clone(),
     });
 
     let res = orbit_client.try_batch_disburse(&sender, &token_address, &splits);
@@ -627,10 +668,12 @@ fn test_batch_disburse_fails_when_split_amount_negative_and_no_recipient_paid() 
     splits.push_back(PaymentSplit {
         recipient: recipient_1.clone(),
         amount: 30_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: recipient_2.clone(),
         amount: -10_0000000,
+        token: token_address.clone(),
     });
 
     let res = orbit_client.try_batch_disburse(&sender, &token_address, &splits);
@@ -680,7 +723,7 @@ fn test_contract_events_published_for_all_entrypoints() {
         user.to_val(),
         merchant.to_val(),
     ];
-    let create_data = (token_address.clone(), amount, interval, 0u64).into_val(&env);
+    let create_data = (token_address.clone(), amount, interval, 0u64, 0i128).into_val(&env);
     let expected_create = soroban_sdk::vec![
         &env,
         (orbit_client.address.clone(), create_topics, create_data),
@@ -717,10 +760,12 @@ fn test_contract_events_published_for_all_entrypoints() {
     splits.push_back(PaymentSplit {
         recipient: rec1,
         amount: 15_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: rec2,
         amount: 25_0000000,
+        token: token_address.clone(),
     });
 
     orbit_client.batch_disburse(&sender, &token_address, &splits);
@@ -731,9 +776,22 @@ fn test_contract_events_published_for_all_entrypoints() {
         sender.clone().to_val(),
     ];
     let disburse_data = (token_address.clone(), 2u32, 40_0000000i128).into_val(&env);
+    let summary_topics = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "payroll_summary").to_val(),
+        sender.clone().to_val(),
+    ];
+    let summary_data = (
+        soroban_sdk::vec![&env, token_address.clone()],
+        soroban_sdk::vec![&env, 40_0000000i128],
+        2u32,
+        env.ledger().sequence(),
+    )
+        .into_val(&env);
     let expected_disburse = soroban_sdk::vec![
         &env,
         (orbit_client.address.clone(), disburse_topics, disburse_data),
+        (orbit_client.address.clone(), summary_topics, summary_data),
     ];
     assert_eq!(
         env.events().all().filter_by_contract(&orbit_client.address),
@@ -776,6 +834,58 @@ fn test_cancel_vault_removes_vault_and_blocks_pull() {
     assert!(res.is_err());
     assert_eq!(token_client.balance(&merchant), 0);
     assert_eq!(token_client.balance(&user), 100_0000000);
+}
+
+#[test]
+fn test_early_cancellation_charges_agreed_fee_before_removing_vault() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &100);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    token_client.approve(&user, &contract_id, &100, &2_000_000);
+    orbit.create_vault(&user, &merchant, &token, &10, &100);
+    orbit.configure_cancellation_terms(&user, &merchant, &10, &5);
+
+    orbit.cancel_vault(&user, &merchant);
+
+    assert_eq!(token_client.balance(&merchant), 5);
+    assert_eq!(token_client.balance(&user), 95);
+    assert_eq!(orbit.get_vault(&user, &merchant), None);
+}
+
+#[test]
+fn test_cancellation_after_commitment_has_no_fee() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &100);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    token_client.approve(&user, &contract_id, &100, &2_000_000);
+    orbit.create_vault(&user, &merchant, &token, &10, &100);
+    orbit.configure_cancellation_terms(&user, &merchant, &10, &5);
+    env.ledger().set_sequence_number(10);
+
+    orbit.cancel_vault(&user, &merchant);
+
+    assert_eq!(token_client.balance(&merchant), 0);
+    assert_eq!(token_client.balance(&user), 100);
 }
 
 #[test]
@@ -939,10 +1049,12 @@ fn setup_payroll<'a>() -> PayrollSetup<'a> {
     splits.push_back(PaymentSplit {
         recipient: recipient_1.clone(),
         amount: 10_0000000,
+        token: token_address.clone(),
     });
     splits.push_back(PaymentSplit {
         recipient: recipient_2.clone(),
         amount: 20_0000000,
+        token: token_address.clone(),
     });
 
     PayrollSetup {
@@ -1029,6 +1141,18 @@ fn test_payroll_executes_after_threshold_of_distinct_approvals() {
         id.into_val(&s.env),
     ];
     let executed_data = (s.token_address.clone(), 2u32, 30_0000000i128).into_val(&s.env);
+    let summary_topics = soroban_sdk::vec![
+        &s.env,
+        Symbol::new(&s.env, "payroll_summary").to_val(),
+        s.sender.to_val(),
+        id.into_val(&s.env),
+    ];
+    let summary_data = (
+        soroban_sdk::vec![&s.env, s.token_address.clone()],
+        soroban_sdk::vec![&s.env, 30_0000000i128],
+        2u32,
+    )
+        .into_val(&s.env);
     assert_eq!(
         s.env
             .events()
@@ -1041,6 +1165,7 @@ fn test_payroll_executes_after_threshold_of_distinct_approvals() {
                 executed_topics,
                 executed_data
             ),
+            (s.orbit_client.address.clone(), summary_topics, summary_data),
         ]
     );
 
@@ -1310,6 +1435,7 @@ fn test_propose_payroll_rejects_invalid_splits() {
     zero_split.push_back(PaymentSplit {
         recipient: Address::generate(&s.env),
         amount: 0,
+        token: s.token_address.clone(),
     });
     assert!(s
         .orbit_client
@@ -2298,7 +2424,7 @@ fn test_create_vault_from_plan_emits_vault_created_event() {
         (
             orbit_client.address.clone(),
             vault_topics,
-            (token.clone(), amount, interval, 0u64).into_val(&env),
+            (token.clone(), amount, interval, 0u64, 0i128).into_val(&env),
         ),
     ];
     assert_eq!(env.events().all(), expected);
@@ -2731,9 +2857,11 @@ fn test_escrow_claim_dispute_and_partial_arbitration() {
     env.ledger().set_timestamp(41);
     assert!(client.try_claim_expired_dispute(&0, &merchant).is_err());
     assert!(client.try_claim_escrow_funds(&merchant, &0).is_err());
-    assert!(client.try_resolve_dispute(&user, &0, &50).is_err());
-    assert!(client.try_resolve_dispute(&arbitrator, &0, &101).is_err());
-    client.resolve_dispute(&arbitrator, &0, &25);
+    assert!(client.try_resolve_pull_dispute(&user, &0, &50).is_err());
+    assert!(client
+        .try_resolve_pull_dispute(&arbitrator, &0, &101)
+        .is_err());
+    client.resolve_pull_dispute(&arbitrator, &0, &25);
     assert_eq!(token.balance(&user), 925);
     assert_eq!(token.balance(&merchant), 75);
     assert!(client.get_escrow(&0).is_none());
@@ -2747,6 +2875,9 @@ fn test_escrow_claim_dispute_and_partial_arbitration() {
     assert_eq!(token.balance(&merchant), 175);
     assert!(client.get_escrow(&1).is_none());
 
+    // The second pull settled at t=110 with a 100-second interval, so the next
+    // one is not due until t=210.
+    env.ledger().set_timestamp(210);
     client.pull_funds(&user, &merchant);
     client.raise_dispute(&user, &merchant, &2);
     assert!(client.try_claim_expired_dispute(&2, &arbitrator).is_err());
@@ -4440,6 +4571,49 @@ fn test_pull_without_stake_charges_full_amount() {
 }
 
 #[test]
+fn test_recurring_loyalty_discount_unlocks_after_completed_cycles() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token);
+    StellarAssetClient::new(&env, &token).mint(&user, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    token_client.approve(&user, &contract_id, &1_000, &2_000_000);
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+    orbit.configure_vault_loyalty_schedule(
+        &user,
+        &merchant,
+        &soroban_sdk::vec![
+            &env,
+            LoyaltyDiscountTier {
+                cycle_count: 2,
+                discount_bps: 500,
+            },
+        ],
+    );
+
+    env.ledger().set_timestamp(1_000);
+    orbit.pull_funds(&user, &merchant);
+    env.ledger().set_timestamp(1_100);
+    orbit.pull_funds(&user, &merchant);
+    env.ledger().set_timestamp(1_200);
+    orbit.pull_funds(&user, &merchant);
+
+    assert_eq!(token_client.balance(&merchant), 295);
+    assert_eq!(
+        orbit.get_vault(&user, &merchant).unwrap().settled_cycle_count,
+        3
+    );
+}
+
+#[test]
 #[should_panic]
 fn test_loyalty_unstake_before_lock_elapses_is_rejected() {
     let env = Env::default();
@@ -4619,4 +4793,1184 @@ fn test_cancel_vault_with_signature() {
     orbit.cancel_vault_with_signature(&user, &merchant, &deadline, &cancel_signature);
     assert!(orbit.get_vault(&user, &merchant).is_none());
     assert_eq!(orbit.get_user_nonce(&user), 2);
+}
+
+// ----------------------------------------------------------------------------
+// ISSUE #300: VAULT EXPIRATION AND LIFETIME CAPS
+// ----------------------------------------------------------------------------
+
+#[test]
+fn test_expired_vault_cannot_be_pulled() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    StellarAssetClient::new(&env, &token_address).mint(&user, &100_0000000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    TokenClient::new(&env, &token_address).approve(&user, &orbit.address, &100_0000000, &2_000_000);
+
+    let expiration = env.ledger().sequence() + 10;
+    orbit.create_vault_with_limits(
+        &user,
+        &merchant,
+        &token_address,
+        &10_0000000,
+        &100,
+        &expiration,
+        &UNLIMITED_LIFETIME_CAP,
+    );
+
+    env.ledger().set_timestamp(500);
+    env.ledger().set_sequence_number(expiration);
+    assert!(orbit.try_pull_funds(&user, &merchant).is_err());
+    let vault = orbit.get_vault(&user, &merchant).unwrap();
+    // The expired-vault guard rejects the call; because Soroban reverts all
+    // writes from a failed invocation, no terminal status can be latched by a
+    // call that itself fails. No funds move and later attempts fail the same way.
+    assert_eq!(vault.payment_status, PAYMENT_ACTIVE);
+    assert_eq!(vault.total_pulled_amount, 0);
+}
+
+#[test]
+fn test_lifetime_cap_exhaustion_is_terminal() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    StellarAssetClient::new(&env, &token_address).mint(&user, &100_0000000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    TokenClient::new(&env, &token_address).approve(&user, &orbit.address, &100_0000000, &2_000_000);
+
+    orbit.create_vault_with_limits(
+        &user,
+        &merchant,
+        &token_address,
+        &10_0000000,
+        &100,
+        &0,
+        &20_0000000,
+    );
+
+    env.ledger().set_timestamp(150);
+    orbit.pull_funds(&user, &merchant);
+    env.ledger().set_timestamp(250);
+    orbit.pull_funds(&user, &merchant);
+
+    let vault = orbit.get_vault(&user, &merchant).unwrap();
+    assert_eq!(vault.total_pulled_amount, 20_0000000);
+    assert_eq!(vault.payment_status, PAYMENT_EXPIRED);
+
+    env.ledger().set_timestamp(350);
+    assert!(orbit.try_pull_funds(&user, &merchant).is_err());
+    assert!(orbit
+        .try_configure_vault_limits(&user, &merchant, &0, &50_0000000)
+        .is_err());
+}
+
+// ----------------------------------------------------------------------------
+// ISSUE #301: MULTI-TOKEN PAYROLL
+// ----------------------------------------------------------------------------
+
+#[test]
+fn test_batch_disburse_supports_distinct_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let sender = Address::generate(&env);
+    let recipient_a = Address::generate(&env);
+    let recipient_b = Address::generate(&env);
+    let admin_a = Address::generate(&env);
+    let admin_b = Address::generate(&env);
+    let token_a = env.register_stellar_asset_contract_v2(admin_a).address();
+    let token_b = env.register_stellar_asset_contract_v2(admin_b).address();
+    StellarAssetClient::new(&env, &token_a).mint(&sender, &100);
+    StellarAssetClient::new(&env, &token_b).mint(&sender, &100);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    TokenClient::new(&env, &token_a).approve(&sender, &orbit.address, &100, &2_000_000);
+    TokenClient::new(&env, &token_b).approve(&sender, &orbit.address, &100, &2_000_000);
+
+    let mut splits = Vec::new(&env);
+    splits.push_back(PaymentSplit {
+        recipient: recipient_a.clone(),
+        amount: 30,
+        token: token_a.clone(),
+    });
+    splits.push_back(PaymentSplit {
+        recipient: recipient_b.clone(),
+        amount: 40,
+        token: token_b.clone(),
+    });
+
+    orbit.batch_disburse(&sender, &token_a, &splits);
+
+    assert_eq!(TokenClient::new(&env, &token_a).balance(&recipient_a), 30);
+    assert_eq!(TokenClient::new(&env, &token_b).balance(&recipient_b), 40);
+    assert_eq!(TokenClient::new(&env, &token_a).balance(&recipient_b), 0);
+    assert_eq!(TokenClient::new(&env, &token_b).balance(&recipient_a), 0);
+}
+
+#[test]
+fn test_multi_token_payroll_requires_each_token_allowance() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_a = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let token_b = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    StellarAssetClient::new(&env, &token_a).mint(&sender, &100);
+    StellarAssetClient::new(&env, &token_b).mint(&sender, &100);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    TokenClient::new(&env, &token_a).approve(&sender, &orbit.address, &100, &2_000_000);
+    TokenClient::new(&env, &token_b).approve(&sender, &orbit.address, &9, &2_000_000);
+
+    let mut splits = Vec::new(&env);
+    splits.push_back(PaymentSplit {
+        recipient: recipient.clone(),
+        amount: 10,
+        token: token_a.clone(),
+    });
+    splits.push_back(PaymentSplit {
+        recipient,
+        amount: 10,
+        token: token_b.clone(),
+    });
+
+    assert!(orbit
+        .try_batch_disburse(&sender, &token_a, &splits)
+        .is_err());
+    assert_eq!(TokenClient::new(&env, &token_a).balance(&sender), 100);
+    assert_eq!(TokenClient::new(&env, &token_b).balance(&sender), 100);
+}
+
+// ----------------------------------------------------------------------------
+// ISSUE #302: MERKLE REWARD CLAIMS
+// ----------------------------------------------------------------------------
+
+#[test]
+fn test_merkle_reward_claim_is_verified_and_single_use() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let claimant_a = Address::generate(&env);
+    let claimant_b = Address::generate(&env);
+    let reward_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    StellarAssetClient::new(&env, &reward_token).mint(&admin, &100);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    TokenClient::new(&env, &reward_token).approve(&admin, &orbit.address, &100, &2_000_000);
+
+    let leaf_a = reward_leaf(&env, &claimant_a, 30);
+    let leaf_b = reward_leaf(&env, &claimant_b, 40);
+    let root = merkle_hash_pair(&env, &leaf_a, &leaf_b);
+    orbit.set_reward_root(&admin, &reward_token, &root);
+    assert_eq!(orbit.get_reward_root(), Some(root.clone()));
+    assert_eq!(orbit.get_reward_admin(), Some(admin.clone()));
+
+    orbit.claim_reward(&claimant_a, &30, &soroban_sdk::vec![&env, leaf_b.clone()]);
+    assert_eq!(
+        TokenClient::new(&env, &reward_token).balance(&claimant_a),
+        30
+    );
+    assert!(orbit.is_reward_claimed(&claimant_a));
+    assert!(orbit
+        .try_claim_reward(&claimant_a, &30, &soroban_sdk::vec![&env, leaf_b.clone()])
+        .is_err());
+
+    orbit.claim_reward(&claimant_b, &40, &soroban_sdk::vec![&env, leaf_a]);
+    assert_eq!(
+        TokenClient::new(&env, &reward_token).balance(&claimant_b),
+        40
+    );
+
+    // Wrong amount yields a different leaf, so the proof no longer verifies.
+    assert!(orbit
+        .try_claim_reward(
+            &Address::generate(&env),
+            &31,
+            &soroban_sdk::vec![&env, leaf_b]
+        )
+        .is_err());
+
+    let outsider = Address::generate(&env);
+    assert!(orbit
+        .try_set_reward_root(
+            &outsider,
+            &reward_token,
+            &BytesN::from_array(&env, &[9u8; 32])
+        )
+        .is_err());
+}
+
+#[test]
+fn test_reward_root_and_claim_reject_invalid_inputs() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let claimant = Address::generate(&env);
+    let reward_token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    assert!(orbit
+        .try_set_reward_root(&admin, &reward_token, &BytesN::from_array(&env, &[0u8; 32]))
+        .is_err());
+    assert!(orbit
+        .try_claim_reward(&claimant, &1, &Vec::new(&env))
+        .is_err());
+
+    let root = BytesN::from_array(&env, &[7u8; 32]);
+    orbit.set_reward_root(&admin, &reward_token, &root);
+    assert!(orbit
+        .try_claim_reward(&claimant, &0, &Vec::new(&env))
+        .is_err());
+    assert!(orbit
+        .try_claim_reward(&claimant, &1, &soroban_sdk::vec![&env, root])
+        .is_err());
+}
+
+// ---------------------------------------------------------------------------
+// #296: delegated vault authorization via typed signatures
+// ---------------------------------------------------------------------------
+
+struct DelegatedFixture {
+    env: Env,
+    orbit: OrbitContractClient<'static>,
+    contract_id: Address,
+    signing_key: ed25519_dalek::SigningKey,
+    user: Address,
+    merchant: Address,
+    token: Address,
+}
+
+fn delegated_fixture() -> DelegatedFixture {
+    // No mock_all_auths(): delegated creation must not need the subscriber's
+    // (or anyone's) Soroban authorization, only the typed signature.
+    let env = Env::default();
+    let (signing_key, user) = meta_signer(&env, 42);
+    let merchant = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    env.ledger().set_sequence_number(100);
+    DelegatedFixture {
+        env,
+        orbit,
+        contract_id,
+        signing_key,
+        user,
+        merchant,
+        token,
+    }
+}
+
+impl DelegatedFixture {
+    fn authorization(&self, nonce: u64, expiry_ledger: u32) -> DelegatedVaultAuthorization {
+        DelegatedVaultAuthorization {
+            user: self.user.clone(),
+            merchant: self.merchant.clone(),
+            token: self.token.clone(),
+            amount: 20_000_000,
+            interval_ledgers: 17_280,
+            nonce,
+            expiry_ledger,
+        }
+    }
+
+    fn sign(&self, authorization: &DelegatedVaultAuthorization) -> BytesN<64> {
+        self.sign_with(&self.signing_key, authorization)
+    }
+
+    fn sign_with(
+        &self,
+        key: &ed25519_dalek::SigningKey,
+        authorization: &DelegatedVaultAuthorization,
+    ) -> BytesN<64> {
+        let digest = self.env.as_contract(&self.contract_id, || {
+            delegated_vault_digest(&self.env, authorization)
+        });
+        meta_signature(&self.env, key, &digest)
+    }
+}
+
+#[test]
+fn test_delegated_vault_creation_needs_only_the_subscriber_signature() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 200);
+    let signature = f.sign(&authorization);
+
+    f.orbit.create_vault_delegated(&authorization, &signature);
+
+    let vault = f
+        .orbit
+        .get_vault(&f.user, &f.merchant)
+        .expect("vault created");
+    assert_eq!(vault.token, f.token);
+    assert_eq!(vault.amount_per_interval, 20_000_000);
+    assert_eq!(vault.interval_seconds, 17_280 * SECONDS_PER_LEDGER);
+    assert_eq!(vault.grace_period_seconds, DEFAULT_GRACE_PERIOD_SECONDS);
+    assert_eq!(vault.payment_status, PAYMENT_ACTIVE);
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 1);
+    // No authorization was recorded for anyone: the relayer paid, the
+    // subscriber only signed the payload.
+    assert!(f.env.auths().is_empty());
+}
+
+#[test]
+fn test_delegated_vault_emits_event() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 200);
+    f.orbit
+        .create_vault_delegated(&authorization, &f.sign(&authorization));
+
+    let topics = soroban_sdk::vec![
+        &f.env,
+        Symbol::new(&f.env, "vault_delegated").to_val(),
+        f.user.clone().to_val(),
+        f.merchant.clone().to_val(),
+    ];
+    let data = (f.token.clone(), 20_000_000i128, 17_280u32, 0u64).into_val(&f.env);
+    // The standard vault_created event comes first, so existing indexers see a
+    // delegated vault exactly like any other; vault_delegated follows.
+    let created_topics = soroban_sdk::vec![
+        &f.env,
+        Symbol::new(&f.env, "vault_created").to_val(),
+        f.user.clone().to_val(),
+        f.merchant.clone().to_val(),
+    ];
+    let created_data = (
+        f.token.clone(),
+        20_000_000i128,
+        17_280u64 * SECONDS_PER_LEDGER,
+        0u64,
+        0i128,
+    )
+        .into_val(&f.env);
+    assert_eq!(
+        f.env.events().all().filter_by_contract(&f.contract_id),
+        soroban_sdk::vec![
+            &f.env,
+            (f.contract_id.clone(), created_topics, created_data),
+            (f.contract_id.clone(), topics, data)
+        ]
+    );
+}
+
+#[test]
+fn test_delegated_vault_rejects_replayed_signature() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 200);
+    let signature = f.sign(&authorization);
+    f.orbit.create_vault_delegated(&authorization, &signature);
+
+    let replay = f
+        .orbit
+        .try_create_vault_delegated(&authorization, &signature);
+    assert_eq!(replay, Err(Ok(DelegatedAuthError::InvalidNonce)));
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 1);
+}
+
+#[test]
+fn test_delegated_vault_rejects_a_nonce_that_is_not_current() {
+    let f = delegated_fixture();
+    // Signed ahead of time for nonce 3 while the subscriber is still at 0.
+    let future = f.authorization(3, 200);
+    assert_eq!(
+        f.orbit
+            .try_create_vault_delegated(&future, &f.sign(&future)),
+        Err(Ok(DelegatedAuthError::InvalidNonce))
+    );
+    assert!(f.orbit.get_vault(&f.user, &f.merchant).is_none());
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 0);
+}
+
+#[test]
+fn test_delegated_vault_rejects_expired_signature() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 150);
+    let signature = f.sign(&authorization);
+
+    f.env.ledger().set_sequence_number(151);
+    assert_eq!(
+        f.orbit
+            .try_create_vault_delegated(&authorization, &signature),
+        Err(Ok(DelegatedAuthError::SignatureExpired))
+    );
+    assert!(f.orbit.get_vault(&f.user, &f.merchant).is_none());
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 0);
+}
+
+#[test]
+fn test_delegated_vault_accepts_signature_on_its_expiry_ledger() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 150);
+    let signature = f.sign(&authorization);
+
+    f.env.ledger().set_sequence_number(150);
+    f.orbit.create_vault_delegated(&authorization, &signature);
+    assert!(f.orbit.get_vault(&f.user, &f.merchant).is_some());
+}
+
+#[test]
+fn test_delegated_vault_rejects_signature_from_another_key() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 200);
+    let (mallory, _) = meta_signer(&f.env, 99);
+    let forged = f.sign_with(&mallory, &authorization);
+
+    // The host's Ed25519 check aborts the call; nothing is written.
+    let result = f.orbit.try_create_vault_delegated(&authorization, &forged);
+    assert!(matches!(result, Err(Err(_))), "{result:?}");
+    assert!(f.orbit.get_vault(&f.user, &f.merchant).is_none());
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 0);
+}
+
+#[test]
+fn test_delegated_vault_rejects_garbage_signature() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 200);
+    let garbage = BytesN::from_array(&f.env, &[7u8; 64]);
+    assert!(f
+        .orbit
+        .try_create_vault_delegated(&authorization, &garbage)
+        .is_err());
+    assert!(f.orbit.get_vault(&f.user, &f.merchant).is_none());
+}
+
+#[test]
+fn test_delegated_vault_rejects_tampered_terms() {
+    let f = delegated_fixture();
+    let signed = f.authorization(0, 200);
+    let signature = f.sign(&signed);
+
+    // A relayer raising the amount, swapping the token or redirecting the
+    // merchant invalidates the subscriber's signature.
+    let mut more = signed.clone();
+    more.amount = 999_000_000;
+    let mut other_token = signed.clone();
+    other_token.token = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+    let mut other_merchant = signed.clone();
+    other_merchant.merchant = Address::generate(&f.env);
+    let mut longer_expiry = signed.clone();
+    longer_expiry.expiry_ledger = 10_000;
+
+    for tampered in [more, other_token, other_merchant, longer_expiry] {
+        assert!(f
+            .orbit
+            .try_create_vault_delegated(&tampered, &signature)
+            .is_err());
+        assert!(f.orbit.get_vault(&f.user, &tampered.merchant).is_none());
+    }
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 0);
+}
+
+#[test]
+fn test_delegated_signature_is_bound_to_one_contract() {
+    let f = delegated_fixture();
+    let authorization = f.authorization(0, 200);
+    let signature = f.sign(&authorization);
+
+    let other_id = f.env.register(OrbitContract, ());
+    let other = OrbitContractClient::new(&f.env, &other_id);
+    assert!(other
+        .try_create_vault_delegated(&authorization, &signature)
+        .is_err());
+    assert!(other.get_vault(&f.user, &f.merchant).is_none());
+}
+
+#[test]
+fn test_delegated_vault_rejects_non_account_subscriber() {
+    let f = delegated_fixture();
+    let mut authorization = f.authorization(0, 200);
+    // A contract address has no Ed25519 key that could have signed.
+    authorization.user = f.contract_id.clone();
+    assert_eq!(
+        f.orbit
+            .try_create_vault_delegated(&authorization, &BytesN::from_array(&f.env, &[0u8; 64])),
+        Err(Ok(DelegatedAuthError::InvalidSignature))
+    );
+}
+
+#[test]
+fn test_delegated_vault_rejects_invalid_terms_before_verifying() {
+    let f = delegated_fixture();
+    let mut zero_amount = f.authorization(0, 200);
+    zero_amount.amount = 0;
+    let mut zero_interval = f.authorization(0, 200);
+    zero_interval.interval_ledgers = 0;
+    for authorization in [zero_amount, zero_interval] {
+        assert_eq!(
+            f.orbit
+                .try_create_vault_delegated(&authorization, &f.sign(&authorization)),
+            Err(Ok(DelegatedAuthError::InvalidAuthorization))
+        );
+    }
+}
+
+#[test]
+fn test_delegated_and_meta_signatures_share_one_nonce() {
+    let f = delegated_fixture();
+    // A #207 meta-transaction signed for nonce 0 ...
+    f.env.ledger().set_timestamp(1_000);
+    let meta_digest = f.env.as_contract(&f.contract_id, || {
+        create_vault_meta_digest(&f.env, &f.user, &f.merchant, &f.token, 29, 86_400, 0, 2_000)
+    });
+    let meta_sig = meta_signature(&f.env, &f.signing_key, &meta_digest);
+
+    // ... stops working once a delegated authorization consumes nonce 0.
+    let authorization = f.authorization(0, 200);
+    f.orbit
+        .create_vault_delegated(&authorization, &f.sign(&authorization));
+    assert!(f
+        .orbit
+        .try_create_vault_with_signature(
+            &f.user,
+            &f.merchant,
+            &f.token,
+            &29,
+            &86_400,
+            &2_000,
+            &meta_sig
+        )
+        .is_err());
+    assert_eq!(f.orbit.get_user_nonce(&f.user), 1);
+}
+
+// ----------------------------------------------------------------------------
+// ISSUE #316: BATCH ALLOWANCE RENEWAL
+// ----------------------------------------------------------------------------
+
+#[test]
+fn test_batch_renew_vaults_with_active_expired_and_missing_merchants() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let active_merchant = Address::generate(&env);
+    let expired_merchant = Address::generate(&env);
+    let missing_merchant = Address::generate(&env);
+    let token_address = Address::generate(&env);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let start_sequence = env.ledger().sequence();
+    let extension = 500u64;
+    orbit.create_vault_with_limits(
+        &user,
+        &active_merchant,
+        &token_address,
+        &100,
+        &100,
+        &(start_sequence + 200),
+        &UNLIMITED_LIFETIME_CAP,
+    );
+    orbit.create_vault_with_limits(
+        &user,
+        &expired_merchant,
+        &token_address,
+        &100,
+        &100,
+        &(start_sequence + 20),
+        &UNLIMITED_LIFETIME_CAP,
+    );
+
+    env.ledger().set_sequence_number(start_sequence + 30);
+    assert_eq!(
+        orbit
+            .get_vault(&user, &expired_merchant)
+            .unwrap()
+            .expiration_ledger,
+        start_sequence + 20
+    );
+
+    let merchants = soroban_sdk::vec![
+        &env,
+        active_merchant.clone(),
+        expired_merchant.clone(),
+        missing_merchant.clone()
+    ];
+    orbit.mock_auths(&[MockAuth {
+        address: &user,
+        invoke: &MockAuthInvoke {
+            contract: &orbit.address,
+            fn_name: "batch_renew_vaults",
+            args: (&user, &merchants, &extension).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let expected_active_expiration = start_sequence + 200 + extension as u32;
+    orbit.batch_renew_vaults(&user, &merchants, &extension);
+    let renewal_events = env.events().all();
+
+    let renewed_active = orbit.get_vault(&user, &active_merchant).unwrap();
+    assert_eq!(renewed_active.expiration_ledger, expected_active_expiration);
+
+    let expected_expired_expiration = start_sequence + 30 + extension as u32;
+    let renewed_expired = orbit.get_vault(&user, &expired_merchant).unwrap();
+    assert_eq!(
+        renewed_expired.expiration_ledger,
+        expected_expired_expiration
+    );
+    assert_eq!(renewed_expired.payment_status, PAYMENT_ACTIVE);
+    assert!(renewed_expired.expiration_ledger > env.ledger().sequence());
+
+    assert!(orbit.get_vault(&user, &missing_merchant).is_none());
+
+    let topics = soroban_sdk::vec![
+        &env,
+        Symbol::new(&env, "batch_vaults_renewed").to_val(),
+        user.to_val()
+    ];
+    let data = (2u32, expected_active_expiration).into_val(&env);
+    assert_eq!(
+        renewal_events,
+        soroban_sdk::vec![&env, (orbit.address.clone(), topics, data)]
+    );
+}
+
+#[test]
+fn test_batch_renew_vaults_requires_one_user_authorization() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+
+    env.set_auths(&[]);
+    let merchants = soroban_sdk::vec![&env, merchant.clone()];
+    assert!(orbit
+        .try_batch_renew_vaults(&user, &merchants, &100)
+        .is_err());
+    assert_eq!(
+        orbit.get_vault(&user, &merchant).unwrap().expiration_ledger,
+        0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #346: MUTUAL ESCROW SETTLEMENT TESTS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_mutual_escrow_settlement_full_refund() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let employer = Address::generate(&env);
+    let contractor = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token_address);
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+
+    token_admin_client.mint(&employer, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let amounts = soroban_sdk::vec![&env, 400i128, 600i128];
+    let escrow_id = orbit.create_milestone_escrow(
+        &employer,
+        &contractor,
+        &arbiter,
+        &token_address,
+        &1_000,
+        &amounts,
+    );
+    assert_eq!(token_client.balance(&contract_id), 1_000);
+
+    // Mutual full refund back to employer (employer: 1000, contractor: 0)
+    orbit.mutual_escrow_settlement(&escrow_id, &1_000, &0);
+
+    assert_eq!(token_client.balance(&employer), 1_000);
+    assert_eq!(token_client.balance(&contractor), 0);
+    assert_eq!(token_client.balance(&contract_id), 0);
+
+    let escrow = orbit.get_milestone_escrow(&escrow_id).unwrap();
+    assert_eq!(escrow.status, MilestoneEscrowStatus::SettledMutual);
+    assert_eq!(escrow.released_amount, 1_000);
+
+    // Cannot settle again
+    assert!(orbit.try_mutual_escrow_settlement(&escrow_id, &1_000, &0).is_err());
+}
+
+#[test]
+fn test_mutual_escrow_settlement_full_payout() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let employer = Address::generate(&env);
+    let contractor = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token_address);
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+
+    token_admin_client.mint(&employer, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let amounts = soroban_sdk::vec![&env, 1_000i128];
+    let escrow_id = orbit.create_milestone_escrow(
+        &employer,
+        &contractor,
+        &arbiter,
+        &token_address,
+        &1_000,
+        &amounts,
+    );
+
+    // Mutual full contractor payout (employer: 0, contractor: 1000)
+    orbit.mutual_escrow_settlement(&escrow_id, &0, &1_000);
+
+    assert_eq!(token_client.balance(&employer), 0);
+    assert_eq!(token_client.balance(&contractor), 1_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+
+    let escrow = orbit.get_milestone_escrow(&escrow_id).unwrap();
+    assert_eq!(escrow.status, MilestoneEscrowStatus::SettledMutual);
+}
+
+#[test]
+fn test_mutual_escrow_settlement_partial_split_and_balance_conservation() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let employer = Address::generate(&env);
+    let contractor = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token_address);
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+
+    token_admin_client.mint(&employer, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let amounts = soroban_sdk::vec![&env, 500i128, 500i128];
+    let escrow_id = orbit.create_milestone_escrow(
+        &employer,
+        &contractor,
+        &arbiter,
+        &token_address,
+        &1_000,
+        &amounts,
+    );
+
+    // Release first milestone normally (500)
+    orbit.approve_milestone(&employer, &escrow_id, &0);
+    assert_eq!(token_client.balance(&contractor), 500);
+
+    // Balance conservation: remaining balance is 500. Split total must equal 500.
+    // If sum is 499 or 501, it must fail!
+    assert!(orbit.try_mutual_escrow_settlement(&escrow_id, &250, &200).is_err());
+    assert!(orbit.try_mutual_escrow_settlement(&escrow_id, &300, &300).is_err());
+
+    // Valid partial split: employer 200, contractor 300
+    orbit.mutual_escrow_settlement(&escrow_id, &200, &300);
+
+    assert_eq!(token_client.balance(&employer), 200);
+    assert_eq!(token_client.balance(&contractor), 800); // 500 + 300
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_mutual_escrow_settlement_bypasses_dispute_and_arbiter() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let employer = Address::generate(&env);
+    let contractor = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+
+    token_admin_client.mint(&employer, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let amounts = soroban_sdk::vec![&env, 1_000i128];
+    let escrow_id = orbit.create_milestone_escrow(
+        &employer,
+        &contractor,
+        &arbiter,
+        &token_address,
+        &1_000,
+        &amounts,
+    );
+
+    // Escalate to dispute
+    orbit.dispute_milestone_escrow(&contractor, &escrow_id);
+    assert_eq!(
+        orbit.get_milestone_escrow(&escrow_id).unwrap().status,
+        MilestoneEscrowStatus::Disputed
+    );
+
+    // Mutual dual-signature settlement bypasses arbiter intervention!
+    orbit.mutual_escrow_settlement(&escrow_id, &500, &500);
+
+    let escrow = orbit.get_milestone_escrow(&escrow_id).unwrap();
+    assert_eq!(escrow.status, MilestoneEscrowStatus::SettledMutual);
+
+    // Later arbiter resolution is blocked
+    assert!(orbit.try_resolve_dispute(&arbiter, &escrow_id, &500, &500).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// #336: VAULT PRUNING TESTS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_prune_vault_cancelled_vault_is_cleanly_removed() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let caller = Address::generate(&env);
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+    assert!(orbit.get_vault(&user, &merchant).is_some());
+
+    // Mark vault status as cancelled
+    env.as_contract(&contract_id, || {
+        let key = vault_key(&user, &merchant);
+        let mut vault = load_vault(&env, &key).unwrap();
+        vault.payment_status = PAYMENT_CANCELLED;
+        save_vault(&env, &key, &vault);
+    });
+
+    orbit.prune_vault(&user, &merchant, &caller);
+
+    assert!(orbit.get_vault(&user, &merchant).is_none());
+}
+
+#[test]
+fn test_prune_vault_expired_and_exhausted_is_pruned() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let caller = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token_address);
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+    token_admin_client.mint(&user, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let expiration_ledger = 100u32;
+    token_client.approve(&user, &contract_id, &100, &1_000);
+    orbit.create_vault_with_limits(
+        &user,
+        &merchant,
+        &token_address,
+        &100,
+        &10,
+        &expiration_ledger,
+        &100,
+    );
+
+    // Pull funds to exhaust lifetime cap (total_pulled = 100, lifetime_cap = 100)
+    orbit.pull_funds(&user, &merchant);
+
+    // Advance sequence past expiration_ledger + 172,800
+    env.ledger().set_sequence_number(expiration_ledger + PRUNE_EXPIRATION_THRESHOLD_LEDGERS + 1);
+
+    orbit.prune_vault(&user, &merchant, &caller);
+    assert!(orbit.get_vault(&user, &merchant).is_none());
+}
+
+#[test]
+fn test_prune_vault_rejects_active_unexpired_vault() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let user = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let caller = Address::generate(&env);
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    orbit.create_vault(&user, &merchant, &token, &100, &100);
+
+    // Active unexpired vault cannot be pruned
+    assert!(orbit.try_prune_vault(&user, &merchant, &caller).is_err());
+    assert!(orbit.get_vault(&user, &merchant).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// #345: OFF-CHAIN MULTISIG BATCH DISBURSEMENT TESTS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_batch_disburse_multisig_threshold_and_replay_prevention() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (key1, signer1) = meta_signer(&env, 1);
+    let (key2, signer2) = meta_signer(&env, 2);
+    let (_key3, signer3) = meta_signer(&env, 3);
+    let (outsider_key, outsider) = meta_signer(&env, 99);
+
+    let sender = Address::generate(&env);
+    let recipient1 = Address::generate(&env);
+    let recipient2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_client = TokenClient::new(&env, &token_address);
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+    token_admin_client.mint(&sender, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    token_client.approve(&sender, &contract_id, &1_000, &10_000);
+
+    let splits = soroban_sdk::vec![
+        &env,
+        PaymentSplit {
+            recipient: recipient1.clone(),
+            amount: 300,
+            token: token_address.clone(),
+        },
+        PaymentSplit {
+            recipient: recipient2.clone(),
+            amount: 400,
+            token: token_address.clone(),
+        },
+    ];
+
+    let approvers = soroban_sdk::vec![&env, signer1.clone(), signer2.clone(), signer3.clone()];
+    let expiration_ledger = 500u32;
+    let batch_id = orbit.propose_batch_disburse_multisig(
+        &sender,
+        &token_address,
+        &splits,
+        &2, // threshold 2 of 3
+        &approvers,
+        &expiration_ledger,
+    );
+
+    let nonce = orbit.get_user_nonce(&sender);
+    let digest = env.as_contract(&contract_id, || {
+        multisig_batch_disburse_digest(
+            &env,
+            batch_id,
+            &sender,
+            &token_address,
+            &splits,
+            nonce,
+            expiration_ledger,
+        )
+    });
+
+    let sig1 = meta_signature(&env, &key1, &digest);
+    let sig2 = meta_signature(&env, &key2, &digest);
+    let sig_outsider = meta_signature(&env, &outsider_key, &digest);
+
+    // 1. Insufficient signatures (1 of 2 required) reverts
+    let single_sig = soroban_sdk::vec![
+        &env,
+        SignerSignature {
+            signer: signer1.clone(),
+            signature: sig1.clone(),
+        },
+    ];
+    assert!(orbit.try_batch_disburse_multisig(&batch_id, &single_sig).is_err());
+
+    // 2. Duplicate signatures revert
+    let dup_sigs = soroban_sdk::vec![
+        &env,
+        SignerSignature {
+            signer: signer1.clone(),
+            signature: sig1.clone(),
+        },
+        SignerSignature {
+            signer: signer1.clone(),
+            signature: sig1.clone(),
+        },
+    ];
+    assert!(orbit.try_batch_disburse_multisig(&batch_id, &dup_sigs).is_err());
+
+    // 3. Unauthorized signer reverts
+    let bad_sigs = soroban_sdk::vec![
+        &env,
+        SignerSignature {
+            signer: signer1.clone(),
+            signature: sig1.clone(),
+        },
+        SignerSignature {
+            signer: outsider.clone(),
+            signature: sig_outsider.clone(),
+        },
+    ];
+    assert!(orbit.try_batch_disburse_multisig(&batch_id, &bad_sigs).is_err());
+
+    // 4. Valid 2-of-3 signatures submitted by a third-party relayer succeeds atomically!
+    let valid_sigs = soroban_sdk::vec![
+        &env,
+        SignerSignature {
+            signer: signer1.clone(),
+            signature: sig1.clone(),
+        },
+        SignerSignature {
+            signer: signer2.clone(),
+            signature: sig2.clone(),
+        },
+    ];
+
+    env.set_auths(&[]); // Prove relayer requires no interactive auth on sender/signers
+    orbit.batch_disburse_multisig(&batch_id, &valid_sigs);
+
+    assert_eq!(token_client.balance(&recipient1), 300);
+    assert_eq!(token_client.balance(&recipient2), 400);
+    assert_eq!(token_client.balance(&sender), 300); // 1000 - 700
+
+    // 5. Replay attempt reverts because nonce was consumed and proposal was executed!
+    assert!(orbit.try_batch_disburse_multisig(&batch_id, &valid_sigs).is_err());
+}
+
+#[test]
+fn test_batch_disburse_multisig_rejects_expired_ledger() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (key1, signer1) = meta_signer(&env, 1);
+    let (key2, signer2) = meta_signer(&env, 2);
+
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let token_address = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    let token_admin_client = StellarAssetClient::new(&env, &token_address);
+    token_admin_client.mint(&sender, &1_000);
+
+    let contract_id = env.register(OrbitContract, ());
+    let orbit = OrbitContractClient::new(&env, &contract_id);
+
+    let splits = soroban_sdk::vec![
+        &env,
+        PaymentSplit {
+            recipient: recipient.clone(),
+            amount: 500,
+            token: token_address.clone(),
+        },
+    ];
+    let approvers = soroban_sdk::vec![&env, signer1.clone(), signer2.clone()];
+    let expiration_ledger = 100u32;
+    let batch_id = orbit.propose_batch_disburse_multisig(
+        &sender,
+        &token_address,
+        &splits,
+        &2,
+        &approvers,
+        &expiration_ledger,
+    );
+
+    // Fast-forward sequence past expiration_ledger
+    env.ledger().set_sequence_number(101);
+
+    let nonce = orbit.get_user_nonce(&sender);
+    let digest = env.as_contract(&contract_id, || {
+        multisig_batch_disburse_digest(
+            &env,
+            batch_id,
+            &sender,
+            &token_address,
+            &splits,
+            nonce,
+            expiration_ledger,
+        )
+    });
+    let sig1 = meta_signature(&env, &key1, &digest);
+    let sig2 = meta_signature(&env, &key2, &digest);
+
+    let sigs = soroban_sdk::vec![
+        &env,
+        SignerSignature {
+            signer: signer1.clone(),
+            signature: sig1,
+        },
+        SignerSignature {
+            signer: signer2.clone(),
+            signature: sig2,
+        },
+    ];
+
+    assert!(orbit.try_batch_disburse_multisig(&batch_id, &sigs).is_err());
 }

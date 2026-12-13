@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -27,20 +27,22 @@ import {
   UsersRound,
   Gift,
   Sparkles,
+  Search,
   BarChart3,
   Mail,
   FileSpreadsheet,
   Droplets,
+  Palette,
 } from "lucide-react";
 import { useDashboardTheme, type ThemePreference } from "@/lib/dashboard-theme";
 import { useFiatRates, type FiatCurrency } from "@/lib/fiat-rates";
 import { Brand } from "@/components/layout/brand";
 import { useAuth } from "@/lib/auth-context";
 import { useNotifications } from "@/lib/notification-context";
-import { DashboardTab, NetworkId, NETWORKS } from "./dashboard-types";
+import { DashboardTab, NetworkId, NETWORKS, SubscriptionPlan } from "./dashboard-types";
 import { OverviewView } from "./views/overview-view";
-import { PlansView } from "./views/plans-view";
-import { SubscribersView } from "./views/subscribers-view";
+import { PlansView, INITIAL_PLANS } from "./views/plans-view";
+import { SubscribersView, INITIAL_SUBSCRIBERS } from "./views/subscribers-view";
 import { PayrollView } from "./views/payroll-view";
 import { MultisigView } from "./views/multisig-view";
 import { GiftPassesView } from "./views/gift-passes-view";
@@ -50,11 +52,16 @@ import { DevelopersView } from "./views/developers-view";
 import { RetentionView } from "./views/retention-view";
 import { NotificationTemplatesView } from "./views/notification-templates-view";
 import { TeamView } from "./views/team-view";
+import { TaxComplianceView } from "./views/tax-compliance-view";
+import { BrandSettingsView } from "./views/brand-settings-view";
 import { LocaleSwitcher } from "@/components/layout/locale-switcher";
 import { VaultModal } from "./modals/vault-modal";
 import { DeployVaultModal } from "./modals/deploy-vault-modal";
+import { CreatePlanModal } from "./modals/create-plan-modal";
+import { CommandPalette } from "./modals/command-palette";
 import { ReportsTaxWizardModal } from "./modals/reports-tax-wizard-modal";
 import { NotificationDrawer } from "./drawers/notification-drawer";
+import { WalletPopover } from "@/components/layout/wallet-popover";
 import { NotificationToasts } from "./notification-toasts";
 import { DOCS_URL } from "@/lib/links";
 
@@ -77,12 +84,138 @@ export function DashboardShell() {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isVaultModalOpen, setIsVaultModalOpen] = useState(false);
   const [isDeployModalOpen, setIsDeployModalOpen] = useState(false);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [isCreatePlanOpen, setIsCreatePlanOpen] = useState(false);
+  const [payrollAutoUpload, setPayrollAutoUpload] = useState(false);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>(INITIAL_PLANS);
+  const [subscribers, setSubscribers] = useState(INITIAL_SUBSCRIBERS);
+  const [toastNotification, setToastNotification] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
   const [isReportsWizardOpen, setIsReportsWizardOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [isEditingBusinessName, setIsEditingBusinessName] = useState(false);
   const [businessNameInput, setBusinessNameInput] = useState("");
   const [faucetStatus, setFaucetStatus] = useState<string | null>(null);
   const [faucetBusy, setFaucetBusy] = useState(false);
+  type LiveStatus = "connected" | "reconnecting" | "disconnected";
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("disconnected");
+  const [lostConnectionAt, setLostConnectionAt] = useState<number | null>(null);
+  const liveSocketRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const liveReconnectRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const wsUrl = process.env.NEXT_PUBLIC_WS_URL;
+    if (!wsUrl) {
+      setLiveStatus("disconnected");
+      setLostConnectionAt(Date.now());
+      return undefined;
+    }
+
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      if (liveSocketRef.current?.readyState === WebSocket.OPEN) return;
+      setLiveStatus(reconnectAttemptRef.current > 0 ? "reconnecting" : "disconnected");
+      const socket = new WebSocket(wsUrl);
+      liveSocketRef.current = socket;
+
+      socket.onopen = () => {
+        if (disposed) return;
+        reconnectAttemptRef.current = 0;
+        setLiveStatus("connected");
+        setLostConnectionAt(null);
+      };
+
+      socket.onclose = () => {
+        if (disposed) return;
+        setLiveStatus("reconnecting");
+        setLostConnectionAt((previous) => previous ?? Date.now());
+        const delays = [1000, 2000, 5000, 10000];
+        const delay = delays[Math.min(reconnectAttemptRef.current, delays.length - 1)];
+        const jitter = Math.floor(Math.random() * 500);
+        reconnectAttemptRef.current += 1;
+        reconnectTimerRef.current = setTimeout(connect, delay + jitter);
+      };
+
+      socket.onerror = () => socket.close();
+    };
+
+    connect();
+    liveReconnectRef.current = connect;
+
+    const handleOffline = () => {
+      setLiveStatus("disconnected");
+      setLostConnectionAt(Date.now());
+    };
+    const handleOnline = () => {
+      reconnectAttemptRef.current = 0;
+      connect();
+    };
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handleOnline);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
+      liveReconnectRef.current = null;
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (liveSocketRef.current) {
+        liveSocketRef.current.onclose = null;
+        liveSocketRef.current.close();
+      }
+    };
+  }, []);
+
+  const [staleWarningVisible, setStaleWarningVisible] = useState(false);
+  useEffect(() => {
+    if (!lostConnectionAt) {
+      setStaleWarningVisible(false);
+      return;
+    }
+    const update = () => setStaleWarningVisible(Date.now() - lostConnectionAt > 30_000);
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [lostConnectionAt]);
+
+  const reconnectNow = () => {
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    if (liveSocketRef.current) {
+      liveSocketRef.current.onclose = null;
+      liveSocketRef.current.close();
+      liveSocketRef.current = null;
+    }
+    reconnectAttemptRef.current = 0;
+    setLiveStatus("reconnecting");
+    setLostConnectionAt(Date.now());
+    liveReconnectRef.current?.();
+  };
+
+  // Global keyboard shortcut: Cmd+K (macOS) / Ctrl+K (Windows/Linux) (#308)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  // Auto-dismiss toast after delay
+  useEffect(() => {
+    if (!toastNotification) return;
+    const timer = setTimeout(() => setToastNotification(null), 3500);
+    return () => clearTimeout(timer);
+  }, [toastNotification]);
 
   if (!user) return null;
 
@@ -98,6 +231,43 @@ export function DashboardShell() {
     navigator.clipboard.writeText(user.id);
     setCopiedId(true);
     setTimeout(() => setCopiedId(false), 2000);
+  };
+
+  const handleCreatePlan = (newPlan: SubscriptionPlan) => {
+    setPlans((prev) => [newPlan, ...prev]);
+    setToastNotification({
+      type: "success",
+      message: `Plan "${newPlan.name}" created successfully!`,
+    });
+  };
+
+  const handleDisbursePayroll = () => {
+    setActiveTab("payroll");
+    setPayrollAutoUpload(true);
+  };
+
+  const handleCopySettlementAddress = async () => {
+    const address = user?.linkedVaults?.stellar || user?.walletAddress || "";
+    if (!address) {
+      setToastNotification({
+        type: "error",
+        message: "No settlement address configured for this merchant profile",
+      });
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(address);
+      setToastNotification({
+        type: "success",
+        message: `Settlement address copied: ${address.slice(0, 6)}...${address.slice(-4)}`,
+      });
+    } catch {
+      setToastNotification({
+        type: "error",
+        message: "Failed to copy settlement address to clipboard",
+      });
+    }
   };
 
   const requestTestnetFaucet = async () => {
@@ -184,10 +354,22 @@ export function DashboardShell() {
       badge: null,
     },
     {
+      id: "tax" as DashboardTab,
+      label: t("nav.tax"),
+      icon: ShieldCheck,
+      badge: "IRS/VAT",
+    },
+    {
       id: "developers" as DashboardTab,
       label: t("nav.developers"),
       icon: Code2,
       badge: t("badges.api"),
+    },
+    {
+      id: "brand" as DashboardTab,
+      label: "Brand & checkout",
+      icon: Palette,
+      badge: null,
     },
   ];
 
@@ -368,6 +550,14 @@ export function DashboardShell() {
         {/* Top Header */}
         <header className="h-16 px-6 border-b border-black/10 bg-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={liveStatus !== "connected" ? reconnectNow : undefined}
+              title={liveStatus === "connected" ? "Live data connection" : "Reconnect live data"}
+              className="flex h-8 items-center gap-1.5 rounded-md border border-black/10 bg-white px-2.5 text-xs font-semibold"
+            >
+              {liveStatus === "connected" ? "🟢 Live" : liveStatus === "reconnecting" ? "🟡 Reconnecting..." : "🔴 Offline"}
+            </button>
             <div className="relative">
               <button
                 type="button"
@@ -420,6 +610,21 @@ export function DashboardShell() {
           </div>
 
           <div className="flex items-center gap-3">
+            <WalletPopover />
+            {/* Quick Search / Command Palette Trigger (#308) */}
+            <button
+              onClick={() => setIsCommandPaletteOpen(true)}
+              className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-lg border border-black/10 hover:border-black/25 bg-neutral-50 hover:bg-neutral-100 text-xs text-neutral-500 transition-colors"
+              title="Open Command Palette (⌘K / Ctrl+K)"
+              aria-label="Open Command Palette"
+            >
+              <Search size={14} className="text-neutral-400" />
+              <span>Search commands...</span>
+              <kbd className="ml-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-white border border-black/10 text-neutral-500 shadow-2xs">
+                ⌘K
+              </kbd>
+            </button>
+
             <button
               onClick={toggleDrawer}
               className="relative p-2 rounded-lg border border-black/10 hover:border-black/25 bg-white text-neutral-600 hover:text-black transition-colors"
@@ -477,6 +682,19 @@ export function DashboardShell() {
           </div>
         </header>
 
+        {staleWarningVisible && (
+          <div role="alert" className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+            <span className="font-medium">Live sync interrupted. Reconnecting...</span>
+            <button
+              type="button"
+              onClick={reconnectNow}
+              className="shrink-0 rounded-md border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold"
+            >
+              Reconnect Now
+            </button>
+          </div>
+        )}
+
         {walletNetworkWarning && (
           <div role="alert" className="mx-6 mt-3 flex items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
             <span>{walletNetworkWarning}</span>
@@ -508,7 +726,12 @@ export function DashboardShell() {
 
           {activeTab === "templates" && <NotificationTemplatesView />}
 
-          {activeTab === "payroll" && <PayrollView />}
+          {activeTab === "payroll" && (
+            <PayrollView
+              autoOpenUpload={payrollAutoUpload}
+              onUploadOpened={() => setPayrollAutoUpload(false)}
+            />
+          )}
 
           {activeTab === "multisig" && <MultisigView />}
 
@@ -522,9 +745,33 @@ export function DashboardShell() {
 
           {activeTab === "team" && <TeamView />}
 
+          {activeTab === "tax" && <TaxComplianceView />}
+
           {activeTab === "developers" && <DevelopersView />}
+          {activeTab === "brand" && <BrandSettingsView />}
         </main>
       </div>
+
+      {/* Global Dashboard Command Palette (#308) */}
+      <CommandPalette
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        onNavigateTab={(tab: DashboardTab) => {
+          setActiveTab(tab);
+          setIsMobileMenuOpen(false);
+        }}
+        onOpenCreatePlan={() => setIsCreatePlanOpen(true)}
+        onDisbursePayroll={handleDisbursePayroll}
+        onCopySettlementAddress={handleCopySettlementAddress}
+        user={user}
+      />
+
+      {/* Create Plan Modal (#308 Quick Action) */}
+      <CreatePlanModal
+        isOpen={isCreatePlanOpen}
+        onClose={() => setIsCreatePlanOpen(false)}
+        onCreatePlan={handleCreatePlan}
+      />
 
       {/* Vault Management Modal */}
       <VaultModal
@@ -551,6 +798,26 @@ export function DashboardShell() {
 
       {/* Real-time Notifications Drawer */}
       <NotificationDrawer />
+
+      {/* Toast Notification Pill */}
+      {toastNotification && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-6 right-6 z-50 px-4 py-2.5 rounded-xl shadow-xl border text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2 duration-200 ${
+            toastNotification.type === "success"
+              ? "bg-black text-white border-black/20"
+              : "bg-red-600 text-white border-red-700"
+          }`}
+        >
+          {toastNotification.type === "success" ? (
+            <Check size={14} className="text-emerald-400" />
+          ) : (
+            <X size={14} className="text-white" />
+          )}
+          <span>{toastNotification.message}</span>
+        </div>
+      )}
       <NotificationToasts />
     </div>
   );

@@ -12,6 +12,8 @@ const {
     Keypair, Account, Address, Operation, TransactionBuilder, Networks, BASE_FEE, xdr, hash,
     inspectAuthEntry, buildAuthorizationEntryPreimage, rpc,
 } = require('@stellar/stellar-sdk');
+const { RelayerError, isRelayerError } = require('./relayer-error');
+const { policyFromEnv, validateSponsoredTransaction } = require('./sponsorship');
 
 const DEFAULTS = {
     // Fee bump inclusion fee per operation, in stroops
@@ -24,23 +26,13 @@ const DEFAULTS = {
     queueTimeoutMs: 30000,
     // How long a prepared authorization stays signable (~5s per ledger)
     authValidityLedgers: 100,
+    // Highest inclusion fee per operation the relayer will offer when sponsoring a
+    // subscriber's transaction (#297), however congested the network is
+    maxBaseFeeStroops: 10_000,
     txTimeoutSeconds: 60,
     pendingLedgersBeforeBump: 2,
     maxFeeBumps: 2,
 };
-
-class RelayerError extends Error {
-    constructor(code, status, message, { retryAfter } = {}) {
-        super(message);
-        this.name = 'RelayerError';
-        this.code = code;
-        this.status = status;
-        this.retryAfter = retryAfter;
-    }
-}
-
-// Checked by name rather than instanceof, which fails if the module is loaded twice
-const isRelayerError = (err) => err?.name === 'RelayerError' && Number.isInteger(err.status);
 
 const ADDRESS_CREDENTIAL_TYPES = ['address', 'addressV2'];
 
@@ -73,26 +65,104 @@ const pullInvocation = (contractId, user, merchant) => new xdr.SorobanAuthorized
 // earlier one is still pending, so the cache only advances when a submission is accepted
 // and is dropped (re-read from the ledger) after a txBadSeq.
 class SequenceManager {
-    constructor(server) {
+    constructor(server, redisClient = null) {
         this.server = server;
+        this.redisClient = redisClient;
         this.sequences = new Map();
     }
 
     // Returns an Account whose next built transaction uses the next free sequence number
     async account(publicKey) {
-        if (!this.sequences.has(publicKey)) {
+        if (this.redisClient) {
+            const sharedSequence = await this.redisClient.get(this.keyFor(publicKey));
+            if (sharedSequence !== null) {
+                this.sequences.set(publicKey, sharedSequence);
+            } else {
+                const onChain = await this.server.getAccount(publicKey);
+                const sequence = onChain.sequenceNumber();
+                await this.redisClient.set(this.keyFor(publicKey), sequence, 'PX', 24 * 60 * 60 * 1000, 'NX');
+                const initializedSequence = await this.redisClient.get(this.keyFor(publicKey));
+                this.sequences.set(publicKey, initializedSequence ?? sequence);
+            }
+        } else if (!this.sequences.has(publicKey)) {
             const onChain = await this.server.getAccount(publicKey);
             this.sequences.set(publicKey, onChain.sequenceNumber());
         }
         return new Account(publicKey, this.sequences.get(publicKey));
     }
 
-    commit(publicKey, usedSequence) {
-        this.sequences.set(publicKey, usedSequence);
+    keyFor(publicKey) {
+        return `orbit:stellar:sequence:${publicKey}`;
     }
 
-    invalidate(publicKey) {
+    async commit(publicKey, usedSequence) {
+        this.sequences.set(publicKey, usedSequence);
+        if (this.redisClient) {
+            await this.redisClient.set(this.keyFor(publicKey), usedSequence, 'PX', 24 * 60 * 60 * 1000);
+        }
+    }
+
+    async invalidate(publicKey) {
         this.sequences.delete(publicKey);
+        if (this.redisClient) await this.redisClient.del(this.keyFor(publicKey));
+    }
+}
+
+const RELEASE_SEQUENCE_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
+
+class SourceAccountMutex {
+    constructor(redisClient, { timeoutMs, lockTtlMs = 10 * 60 * 1000, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+        this.redisClient = redisClient;
+        this.timeoutMs = timeoutMs;
+        this.lockTtlMs = lockTtlMs;
+        this.sleep = sleep;
+        this.localLocks = new Map();
+    }
+
+    async acquire(publicKey) {
+        const releaseLocal = await this.acquireLocal(publicKey);
+        if (!this.redisClient) return releaseLocal;
+
+        const key = `orbit:stellar:sequence-lock:${publicKey}`;
+        const token = crypto.randomUUID();
+        const deadline = Date.now() + this.timeoutMs;
+        try {
+            while (Date.now() < deadline) {
+                if (await this.redisClient.set(key, token, 'PX', this.lockTtlMs, 'NX') === 'OK') {
+                    return () => {
+                        this.redisClient.eval(RELEASE_SEQUENCE_LOCK_LUA, 1, key, token)
+                            .catch((error) => console.error(`Failed to release sequence lock for ${publicKey}:`, error))
+                            .finally(releaseLocal);
+                    };
+                }
+                await this.sleep(25);
+            }
+            throw new RelayerError('relayer_busy', 503, 'Source account is busy, please retry later', { retryAfter: 5 });
+        } catch (error) {
+            releaseLocal();
+            throw error;
+        }
+    }
+
+    acquireLocal(publicKey) {
+        const state = this.localLocks.get(publicKey);
+        if (!state) {
+            this.localLocks.set(publicKey, { waiters: [] });
+            return Promise.resolve(() => this.releaseLocal(publicKey));
+        }
+        return new Promise((resolve) => state.waiters.push(resolve));
+    }
+
+    releaseLocal(publicKey) {
+        const state = this.localLocks.get(publicKey);
+        const next = state?.waiters.shift();
+        if (next) next(() => this.releaseLocal(publicKey));
+        else this.localLocks.delete(publicKey);
     }
 }
 
@@ -192,11 +262,18 @@ const createRelayer = ({
     logger = console,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     feeEstimator = null,
+    sponsorshipPolicy = null,
+    redisClient = null,
     options = {},
 }) => {
     const opts = { ...DEFAULTS, ...options };
     const pool = new ChannelPool(channels, { queueTimeoutMs: opts.queueTimeoutMs });
-    const sequences = new SequenceManager(server);
+    const sequences = new SequenceManager(server, redisClient);
+    const sourceAccountMutex = new SourceAccountMutex(redisClient, {
+        timeoutMs: opts.queueTimeoutMs,
+        lockTtlMs: opts.distributedSequenceLockTtlMs,
+        sleep,
+    });
 
     const buildInner = (account, user, merchant, auth) =>
         new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase })
@@ -268,12 +345,14 @@ const createRelayer = ({
     };
 
     // Submits the pull as a sponsored fee bump and waits for confirmation via `confirm(server, hash)`
-    const relayPull = async ({ merchantId, entry, user, merchant, confirm }) => {
+    const relayPull = async ({ merchantId, entry, user, merchant, confirm, onSubmitted }) => {
         const channel = await pool.acquire();
         let reservation = null;
         let submitted = null;
+        let releaseSourceAccount;
 
         try {
+            releaseSourceAccount = await sourceAccountMutex.acquire(channel.publicKey());
             for (let attempt = 1; ; attempt += 1) {
                 const account = await sequences.account(channel.publicKey());
                 let prepared;
@@ -308,14 +387,15 @@ const createRelayer = ({
                     response = await server.sendTransaction(activeFeeBump);
                 } catch (err) {
                     // Unknown whether it was accepted: re-read the sequence next time and keep the booking
-                    sequences.invalidate(channel.publicKey());
+                    await sequences.invalidate(channel.publicKey());
                     reservation = null;
                     throw err;
                 }
 
                 if (response.status === 'PENDING' || response.status === 'DUPLICATE') {
-                    sequences.commit(channel.publicKey(), prepared.sequence);
                     submitted = { hash: response.hash, attempts: attempt, innerTransaction: prepared, fee };
+                    await sequences.commit(channel.publicKey(), prepared.sequence);
+                    if (onSubmitted) await onSubmitted({ txHash: submitted.hash, attempts: attempt });
                     break;
                 }
 
@@ -323,7 +403,7 @@ const createRelayer = ({
                 if (response.status !== 'TRY_AGAIN_LATER' && code !== 'txBadSeq') {
                     throw new RelayerError('submission_rejected', 502, `Relayer submission rejected: ${code ?? response.status}`);
                 }
-                if (code === 'txBadSeq') sequences.invalidate(channel.publicKey());
+                if (code === 'txBadSeq') await sequences.invalidate(channel.publicKey());
                 logger.warn(`Relayer retrying pull after ${code ?? response.status} (attempt ${attempt}/${opts.maxAttempts})`);
 
                 if (attempt >= opts.maxAttempts) {
@@ -332,6 +412,8 @@ const createRelayer = ({
                 await sleep(opts.retryDelayMs * attempt);
             }
 
+            releaseSourceAccount?.();
+            releaseSourceAccount = null;
             const firstLedger = (await server.getLatestLedger()).sequence;
             let confirmation = await confirm(server, submitted.hash);
             // Fee escalation replaces only the outer fee-paying envelope. The exact signed
@@ -371,6 +453,7 @@ const createRelayer = ({
             if (reservation && !submitted) await adjustBudget(merchantId, reservation, -reservation.amount, 0);
             throw err;
         } finally {
+            releaseSourceAccount?.();
             pool.release(channel);
         }
     };
@@ -386,16 +469,83 @@ const createRelayer = ({
         };
     };
 
-    const sponsorTransaction = async ({ txXdr, passphrase = networkPassphrase }) => {
-        const innerTx = TransactionBuilder.fromXDR(txXdr, passphrase);
-        const feeBump = TransactionBuilder.buildFeeBumpTransaction(sponsor, String(opts.baseFee * 2), innerTx, passphrase);
+    /**
+     * Sponsors a subscriber-signed transaction (#297): checks it against the sponsorship
+     * policy, simulates it, wraps it in a fee bump paid by the sponsor within the fee caps,
+     * books the fee against the merchant's daily budget, submits it and waits for the
+     * result. Nothing is signed or spent until every check has passed.
+     *
+     * `resolveMerchant(walletAddress)` returns the registered merchant `{ id }` for the
+     * vault's recipient, or null; unknown recipients are refused.
+     */
+    const sponsorUserTransaction = async ({ txXdr, resolveMerchant, confirm }) => {
+        if (!sponsorshipPolicy) {
+            throw new RelayerError('sponsorship_unavailable', 503, 'Transaction sponsorship is not configured');
+        }
+        let innerTx;
+        try {
+            innerTx = TransactionBuilder.fromXDR(txXdr, networkPassphrase);
+        } catch {
+            throw new RelayerError('invalid_transaction', 400, 'signed_tx_xdr is not a valid transaction envelope');
+        }
+
+        const { merchant: merchantAddress } = validateSponsoredTransaction(innerTx, sponsorshipPolicy);
+        const merchant = await resolveMerchant(merchantAddress);
+        if (!merchant) {
+            throw new RelayerError('recipient_not_allowed', 403, `Vault recipient ${merchantAddress} is not a registered Orbit merchant`);
+        }
+
+        // A transaction that would fail still costs the sponsor its fee, so never submit one
+        const sim = await server.simulateTransaction(innerTx);
+        if (rpc.Api.isSimulationError(sim)) {
+            throw new RelayerError('simulation_failed', 422, `Transaction cannot be executed: ${sim.error}`);
+        }
+
+        // The caller never chooses the fee. The relayer offers its own estimate, clamped to
+        // the base fee cap, and refuses outright if the total would exceed the fee cap.
+        const estimate = feeEstimator ? await feeEstimator.estimate({ priority: 'high' }) : opts.baseFee;
+        const baseFee = Math.max(Number(BASE_FEE), Math.min(Number(estimate), opts.maxBaseFeeStroops));
+        const feeBump = TransactionBuilder.buildFeeBumpTransaction(sponsor, String(baseFee), innerTx, networkPassphrase);
+        const fee = Number(feeBump.fee);
+        if (fee > opts.maxFeeStroops) {
+            throw new RelayerError('fee_cap_exceeded', 422, `Sponsorship fee of ${fee} stroops exceeds the relayer cap of ${opts.maxFeeStroops}`);
+        }
+
+        const usageDate = await budget.reserve(merchant.id, fee);
+        if (!usageDate) {
+            throw new RelayerError('daily_budget_exceeded', 429, 'Daily gas sponsorship budget exceeded for this merchant', { retryAfter: 3600 });
+        }
+        const reservation = { usageDate, amount: fee };
+
         feeBump.sign(sponsor);
-        const submission = await server.sendTransaction(feeBump);
+        let response;
+        try {
+            response = await server.sendTransaction(feeBump);
+        } catch (err) {
+            // Unknown whether it was accepted: keep the booking at the maximum
+            throw new RelayerError('submission_failed', 502, `Could not submit the sponsored transaction: ${err.message}`);
+        }
+        if (response.status !== 'PENDING' && response.status !== 'DUPLICATE') {
+            await adjustBudget(merchant.id, reservation, -fee, 0);
+            if (response.status === 'TRY_AGAIN_LATER') {
+                throw new RelayerError('relayer_busy', 503, 'The network asked to retry later', { retryAfter: 5 });
+            }
+            const code = response.status === 'ERROR' ? resultCode(response.errorResult) : null;
+            throw new RelayerError('submission_rejected', 502, `Sponsored transaction rejected: ${code ?? response.status}`);
+        }
+
+        const confirmation = await confirm(server, response.hash);
+        const charged = confirmation.resultXdr?.feeCharged;
+        const feeCharged = charged === undefined || charged === null ? null : Number(charged);
+        await adjustBudget(merchant.id, reservation, feeCharged === null ? 0 : feeCharged - fee, 1);
+        logger.info?.(`Sponsored transaction ${response.hash} for merchant ${merchant.id}: ${confirmation.status}, fee ${feeCharged ?? fee} stroops`);
+
         return {
-            txHash: submission.hash,
-            status: submission.status,
-            sponsored: true,
-            sponsorAddress: sponsor.publicKey(),
+            status: confirmation.status,
+            txHash: response.hash,
+            feeCharged,
+            maxFee: fee,
+            merchantId: merchant.id,
         };
     };
 
@@ -408,12 +558,12 @@ const createRelayer = ({
         verifyPullAuthorization,
         relayPull,
         budgetStatus,
-        sponsorTransaction,
+        sponsorUserTransaction,
     };
 };
 
 // Builds the relayer from RELAYER_* env vars; returns null when no relayer key is configured
-const createRelayerFromEnv = ({ server, getSupabase, feeEstimator, env = process.env }) => {
+const createRelayerFromEnv = ({ server, getSupabase, feeEstimator, redisClient = null, env = process.env }) => {
     if (!env.RELAYER_SECRET_KEY || !env.ORBIT_CONTRACT_ID) return null;
 
     const envNumber = (name) => (env[name] ? Number(env[name]) : undefined);
@@ -423,21 +573,32 @@ const createRelayerFromEnv = ({ server, getSupabase, feeEstimator, env = process
         maxAttempts: envNumber('RELAYER_MAX_ATTEMPTS'),
         queueTimeoutMs: envNumber('RELAYER_QUEUE_TIMEOUT_MS'),
         authValidityLedgers: envNumber('RELAYER_AUTH_VALIDITY_LEDGERS'),
+        maxBaseFeeStroops: envNumber('RELAYER_MAX_BASE_FEE_STROOPS'),
+        distributedSequenceLockTtlMs: envNumber('RELAYER_SEQUENCE_LOCK_TTL_MS'),
     }).filter(([, value]) => value !== undefined));
 
     const sponsor = Keypair.fromSecret(env.RELAYER_SECRET_KEY);
     const channelSecrets = (env.RELAYER_CHANNEL_SECRET_KEYS || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const channels = channelSecrets.length > 0 ? channelSecrets.map((s) => Keypair.fromSecret(s)) : [sponsor];
+    const networkPassphrase = env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
 
     return createRelayer({
         server,
         sponsor,
-        channels: channelSecrets.length > 0 ? channelSecrets.map((s) => Keypair.fromSecret(s)) : [sponsor],
+        channels,
         contractId: env.ORBIT_CONTRACT_ID,
-        networkPassphrase: env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+        networkPassphrase,
+        // Every relayer account is excluded as a source or signer of sponsored transactions
+        sponsorshipPolicy: policyFromEnv({
+            env,
+            relayerAccounts: [sponsor, ...channels].map((kp) => kp.publicKey()),
+            networkPassphrase,
+        }),
         budget: createSupabaseFeeBudget(getSupabase, {
             dailyLimitStroops: envNumber('RELAYER_DAILY_FEE_LIMIT_STROOPS') ?? DEFAULTS.dailyFeeLimitStroops,
         }),
         feeEstimator,
+        redisClient,
         options,
     });
 };

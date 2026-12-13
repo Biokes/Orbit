@@ -1,6 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { resolveCheckoutTheme } from "./checkoutTheme";
+import { classifyLatency, probeRpcWithFallback } from "./rpcLatency";
+import { calculateSetupFeeBreakdown, initialAuthAmountWithSetupFee } from "./setupFee";
 import { checkUsdcReadiness, usdcReadinessMessage } from "./usdcReadiness";
+import { formatPromoTerms, promoAuthorization, validatePromoCode } from "./promo";
+import {
+  normalizeCadences,
+  getCadenceSavingsBadge,
+  formatCadenceLabel,
+  formatCadenceInterval,
+  resolveCadencePlan,
+} from "./cadenceSwitcher";
 import { CHECKOUT_EVENTS, createCheckoutMessageBridge } from "./checkoutMessageBridge";
 import gsap from "gsap";
 import {
@@ -50,6 +60,11 @@ import {
   payWithAssetsFor,
 } from "./swap";
 import {
+  fetchFeeStats,
+  parseFeeStats,
+  calculateFeeBreakdown,
+} from "./feeEstimation";
+import {
   isPasskeySupported,
   authenticateOrRegisterPasskey,
   PasskeyWalletAdapter,
@@ -74,11 +89,7 @@ import {
   allbridgeUrl,
   watchForBridgedFunds,
 } from "./bridge";
-import {
-  savePendingSession,
-  loadPendingSession,
-  clearPendingSession,
-} from "./pendingSession"; // #265
+import { savePendingSession, loadPendingSession, clearPendingSession } from "./pendingSession"; // #265
 import { createTranslator } from "./i18n"; // #264
 import {
   buildShareText,
@@ -89,6 +100,16 @@ import {
   shortHash,
   xShareUrl,
 } from "./receiptCard";
+  DETECTION_TIMEOUT_MS,
+  DETECTED_BADGE_LABEL,
+  detectInstalledWallets,
+  getQuickConnectWallet,
+  prioritizeWalletChoices,
+} from "./walletDetection";
+import { parseReferralCode } from "./referral"; // #351
+import { initWalletAccountWatcher, promptWalletAccountSwitch } from "./accountSwitcher"; // #352
+import { DEFAULT_SANDBOX_SETTINGS, SANDBOX_PUBLIC_KEY, dispatchSandboxSubscription } from "./sandbox.js"; // #355
+import { SandboxToolbar } from "./SandboxToolbar.jsx"; // #355
 
 const STORAGE_KEY = "orbit:selected-wallet";
 const PENDING_KEY = "orbit:pending-transaction";
@@ -124,23 +145,82 @@ export default function OrbitCheckout({
   tokenContractId = import.meta.env.VITE_USDC_CONTRACT_ID,
   rpcUrl = import.meta.env.VITE_SOROBAN_RPC_URL ||
     "https://soroban-testnet.stellar.org",
+  backupRpcUrl = import.meta.env.VITE_SOROBAN_BACKUP_RPC_URL || "",
+  setupFee = 0,
   networkPassphrase = import.meta.env.VITE_STELLAR_NETWORK_PASSPHRASE ||
     Networks.TESTNET,
   theme = "auto",
   accentColor = "#6366f1",
   borderRadius = "md",
   fontFamily = "inherit",
-  customClasses = {},
+customClasses = {},
   allowedOrigins = DEFAULT_ALLOWED_ORIGINS,
   customFields = [],
+  captureEmail = false,
+  cadences,
+  onSuccess,
+  onError, // #355: called with { code, message } when a subscription fails
+  onClose, // #355: called when the customer closes or cancels checkout
+  sandbox = false, // #355: simulated wallet and settlement, no network or extension
   walletConnectProjectId = import.meta.env.VITE_WALLETCONNECT_PROJECT_ID,
   termsUrl = "",
   privacyUrl = "",
   requireConsent = false,
   locale = "", // #264: explicit locale override, e.g. "es"
   hardwareWallet = false, // #267: set true for extended sign timeout + guidance UI
+  strictDomainEnforcement = false,
+  referralCode = "", // #351: customizable promotional referral tracking code
 }) {
   const isMobile = useMemo(() => isMobileBrowser(), []);
+
+  // #369 — asynchronous Soroban RPC latency monitor & automated fallback
+  const [activeRpcUrl, setActiveRpcUrl] = useState(rpcUrl);
+  const [rpcLatencyState, setRpcLatencyState] = useState(() => ({
+    latencyMs: null,
+    status: classifyLatency(null),
+    usedFallback: false,
+    failedOverFrom: null,
+    error: null,
+  }));
+  const [latencyTooltipOpen, setLatencyTooltipOpen] = useState(false);
+
+  useEffect(() => {
+    setActiveRpcUrl(rpcUrl);
+    if (sandbox) return;
+    let cancelled = false;
+    void probeRpcWithFallback(rpcUrl, backupRpcUrl).then((res) => {
+      if (cancelled) return;
+      setActiveRpcUrl(res.activeRpcUrl);
+      setRpcLatencyState({
+        latencyMs: res.latencyMs,
+        status: res.status,
+        usedFallback: res.usedFallback,
+        failedOverFrom: res.failedOverFrom,
+        error: res.error,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rpcUrl, backupRpcUrl, sandbox]);
+
+  // #355 — sandbox mode: simulated wallet, developer toolbar, no network access
+  const [sandboxSettings, setSandboxSettings] = useState(DEFAULT_SANDBOX_SETTINGS);
+  const [sandboxStatus, setSandboxStatus] = useState("");
+  useEffect(() => {
+    if (sandbox) {
+      setAddress(SANDBOX_PUBLIC_KEY);
+      setIsDemo(false);
+    }
+  }, [sandbox]);
+
+  // #351 — promotional referral tracking code (autodetect from prop or URL ?ref / ?aff)
+  const activeReferralCode = useMemo(() => {
+    return parseReferralCode({
+      propCode: referralCode,
+      search: typeof window !== "undefined" && window.location ? window.location.search : "",
+    });
+  }, [referralCode]);
 
   // #264 — i18n translator bound to the resolved locale
   const t = useMemo(() => createTranslator(locale), [locale]);
@@ -190,11 +270,76 @@ export default function OrbitCheckout({
         : walletChoices,
     [walletChoices, isMobile],
   );
+  const visibleWalletIds = useMemo(
+    () => extensionWalletChoices.map(([id]) => id),
+    [extensionWalletChoices],
+  );
+  const [walletDetection, setWalletDetection] = useState({
+    detectedIds: [],
+    providers: {},
+    complete: false,
+  });
+  const detectedWalletIds = walletDetection.detectedIds;
+  const prioritizedWalletChoices = useMemo(
+    () => prioritizeWalletChoices(extensionWalletChoices, detectedWalletIds),
+    [extensionWalletChoices, detectedWalletIds],
+  );
+  const quickConnectWallet = walletDetection.complete
+    ? getQuickConnectWallet(prioritizedWalletChoices, detectedWalletIds)
+    : null;
+
   const [plan, setPlan] = useState(planData || null);
+  const availableCadences = useMemo(
+    () => normalizeCadences(cadences || planData?.cadences || plan?.cadences),
+    [cadences, planData?.cadences, plan?.cadences]
+  );
+  const [selectedCadence, setSelectedCadence] = useState(() =>
+    availableCadences.length > 0 ? availableCadences[0] : "monthly"
+  );
+  useEffect(() => {
+    if (availableCadences.length > 0 && !availableCadences.includes(selectedCadence)) {
+      setSelectedCadence(availableCadences[0]);
+    }
+  }, [availableCadences, selectedCadence]);
+
+  const activePlan = useMemo(
+    () => (plan ? resolveCadencePlan(plan, selectedCadence) : null),
+    [plan, selectedCadence]
+  );
+  const [originVerification, setOriginVerification] = useState({
+    checking: true,
+    verified: true,
+    strict: strictDomainEnforcement,
+  });
   const [loading, setLoading] = useState(!planData);
   const [error, setError] = useState("");
   const [address, setAddress] = useState("");
   const [showWallets, setShowWallets] = useState(false);
+
+  useEffect(() => {
+    if (!showWallets) return undefined;
+    let cancelled = false;
+    const empty = { detectedIds: [], providers: {}, complete: false };
+    setWalletDetection(empty);
+    detectInstalledWallets({
+      walletIds: visibleWalletIds,
+      timeoutMs: DETECTION_TIMEOUT_MS,
+      onDetected: (snapshot) => {
+        if (!cancelled) setWalletDetection({ ...snapshot, complete: false });
+      },
+    }).then(
+      (result) => {
+        if (!cancelled) setWalletDetection({ ...result, complete: true });
+      },
+      () => {
+        if (!cancelled) setWalletDetection({ ...empty, complete: true });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [showWallets, visibleWalletIds]);
+
   const [processing, setProcessing] = useState(false);
   const [receipt, setReceipt] = useState(null);
   const [usdcReadiness, setUsdcReadiness] = useState(null);
@@ -216,7 +361,56 @@ export default function OrbitCheckout({
   const [pending, setPending] = useState(null);
   const [confirmingSeconds, setConfirmingSeconds] = useState(60);
   const [confirming, setConfirming] = useState(false);
+  const [agreedToTerms, setAgreedToTerms] = useState(false);
 
+  // Connection monitoring & offline detection (#310)
+  const [isOnline, setIsOnline] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    return typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+      ? navigator.onLine
+      : true;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      setError((prev) => (prev?.toLowerCase().includes('offline') ? '' : prev));
+    };
+
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // Custom Receipt Email Capture (#311)
+  const REMEMBER_EMAIL_KEY = 'orbit:remembered-email';
+  const [customerEmail, setCustomerEmail] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return localStorage.getItem(REMEMBER_EMAIL_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [rememberEmail, setRememberEmail] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return !!localStorage.getItem(REMEMBER_EMAIL_KEY);
+    } catch {
+      return false;
+    }
+  });
+  const [emailError, setEmailError] = useState('');
   useEffect(() => () => handoverWatcher.current?.stop(), []);
 
   useEffect(() => {
@@ -429,36 +623,21 @@ export default function OrbitCheckout({
     }
   };
 
-  // USDC plans quote raw 7-decimal token units; fiat plans quote major units directly.
-  const formatPlanAmount = (amount, currency) =>
-    (currency === "USDC" ? Number(amount) / 10000000 : Number(amount)).toFixed(
-      2,
-    );
-
+  // #299: validation reports a specific reason (invalid, expired, used up, not
+  // applicable) and leaves the typed code in place so it can be corrected.
   const applyCoupon = async () => {
     const code = couponCode.trim();
     if (!code) return;
     setCouponApplying(true);
     setCouponError("");
-    try {
-      const response = await fetch(`${apiUrl}/coupons/validate`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ plan_id: plan.id || planId, code }),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.valid) {
-        throw new Error(
-          payload.error || "This coupon code is not valid for this plan.",
-        );
-      }
-      setAppliedCoupon(payload);
-    } catch (reason) {
+    const result = await validatePromoCode({ apiUrl, planId: plan.id || planId, code });
+    if (result.ok) {
+      setAppliedCoupon(result.quote);
+    } else {
       setAppliedCoupon(null);
-      setCouponError(reason.message || "Could not validate this coupon code.");
-    } finally {
-      setCouponApplying(false);
+      setCouponError(result.message);
     }
+    setCouponApplying(false);
   };
 
   const removeCoupon = () => {
@@ -511,6 +690,32 @@ export default function OrbitCheckout({
       setSwitchingNetwork(false);
     }
   };
+
+  // #352: Account Change Listener & Inline Re-Authorization
+  const handleAccountChange = (newAddress) => {
+    if (!newAddress || newAddress === address) return;
+    setAddress(newAddress);
+    // Smoothly reset authorization state to allow signing with newly active account
+    setProcessing(false);
+    setConfirming(false);
+    setPending(null);
+    setError("");
+    setReceipt(null);
+    // Immediately re-query USDC balance, spendable assets, and trustline status
+    setBalanceRefreshTick((tick) => tick + 1);
+    dispatch("orbit:wallet_connected", { address: newAddress });
+    dispatch("orbit:account_changed", { previousAddress: address, address: newAddress });
+  };
+
+  useEffect(() => {
+    if (!address || isDemo || sandbox) return undefined;
+    const watcher = initWalletAccountWatcher({
+      currentAddress: address,
+      onAccountChange: handleAccountChange,
+      onNetworkChange: () => checkNetwork(),
+    });
+    return () => watcher.stop();
+  }, [address, isDemo]);
 
   useEffect(() => {
     if (!walletConnectProjectId) {
@@ -599,6 +804,58 @@ export default function OrbitCheckout({
       .finally(() => setLoading(false));
     return () => controller.abort();
   }, [apiUrl, planData, planId]);
+
+  useEffect(() => {
+    if (!plan || typeof window === "undefined") return undefined;
+    const merchantAddress =
+      plan.merchants?.wallet_address ||
+      plan.merchant_address ||
+      plan.merchantAddress ||
+      "";
+    if (!merchantAddress) {
+      setOriginVerification({ checking: false, verified: true, strict: strictDomainEnforcement });
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    setOriginVerification({ checking: true, verified: true, strict: strictDomainEnforcement });
+    fetch(`${apiUrl}/merchants/verify-origin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        merchantAddress,
+        planId: plan.id || planId,
+        origin: window.location.origin,
+      }),
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Origin verification unavailable");
+        return response.json();
+      })
+      .then((result) => {
+        const domains = result.authorizedDomains || result.allowedDomains || result.allowed_domains || [];
+        const normalizedCurrent = window.location.hostname.toLowerCase().replace(/\.$/, "");
+        const normalizedDomains = domains.map((domain) =>
+          String(domain).toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/:\d+$/, "").replace(/\.$/, "")
+        );
+        const apiVerified = result.verified === true;
+        const matchedDomain = normalizedDomains.includes(normalizedCurrent);
+        const strict = result.strictDomainEnforcement === true || result.strict_domain_enforcement === true || strictDomainEnforcement;
+        setOriginVerification({
+          checking: false,
+          verified: apiVerified || matchedDomain || normalizedDomains.length === 0,
+          strict,
+        });
+      })
+      .catch(() => setOriginVerification({
+        checking: false,
+        verified: !strictDomainEnforcement,
+        strict: strictDomainEnforcement,
+      }));
+
+    return () => controller.abort();
+  }, [apiUrl, plan, planId, strictDomainEnforcement]);
 
   useEffect(() => {
     if (plan) dispatch("orbit:ready", { planId: plan.id || planId });
@@ -830,10 +1087,10 @@ export default function OrbitCheckout({
         isNew,
       });
     } catch (reason) {
-      const message =
-        reason?.message || "Biometric passkey authentication failed.";
+      const message = reason?.message || 'Passkey authentication failed or was cancelled.';
       setError(message);
-      dispatch("orbit:error", { message });
+      setShowWallets(true);
+      dispatch('orbit:error', { message });
     }
   };
 
@@ -887,6 +1144,7 @@ export default function OrbitCheckout({
     setReceipt(null);
     setIsWrongNetwork(false);
     dispatch("orbit:close");
+    onClose?.();
   };
 
   const payWithAssets = useMemo(
@@ -910,7 +1168,7 @@ export default function OrbitCheckout({
     Boolean(selectedPayWith) && selectedPayWith.code !== PLAN_CURRENCY_CODE;
 
   useEffect(() => {
-    if (!address || !plan?.usdc_amount || !planCurrency || isDemo) {
+    if (!address || !plan?.usdc_amount || !planCurrency || isDemo || sandbox) {
       setUsdcReadiness(null); setUsdcCheckPending(false); setUsdcCheckError("");
       return undefined;
     }
@@ -925,7 +1183,7 @@ export default function OrbitCheckout({
 
   // Load the wallet's spendable balances once it connects
   useEffect(() => {
-    if (!address || isDemo) {
+    if (!address || isDemo || sandbox) {
       setPayWithBalances([]);
       return undefined;
     }
@@ -941,6 +1199,29 @@ export default function OrbitCheckout({
       cancelled = true;
     };
   }, [address, horizonUrl, payWithAssets, isDemo, balanceRefreshTick]);
+
+  // Dynamic Horizon Fee Stats & Congestion Monitoring
+  const [feeStats, setFeeStats] = useState(() => parseFeeStats(null));
+  const [feeBidType, setFeeBidType] = useState("recommended"); // "recommended" | "standard"
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchFeeStats({ horizonUrl })
+      .then((stats) => {
+        if (!cancelled) setFeeStats(stats);
+      })
+      .catch(() => {
+        if (!cancelled) setFeeStats(parseFeeStats(null));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [horizonUrl, balanceRefreshTick]);
+
+  const feeBreakdown = useMemo(
+    () => calculateFeeBreakdown({ feeStats, feeBidType, operationsCount: isSessionKey ? 1 : 2 }),
+    [feeStats, feeBidType, isSessionKey],
+  );
 
   useEffect(() => () => bridgeWatcher.current?.stop(), []);
 
@@ -1084,6 +1365,10 @@ export default function OrbitCheckout({
   }, [isSwap, selectedPayWith, slippagePct, plan, planCurrency, horizonUrl]);
 
   const startHandover = async () => {
+    if (originVerification.strict && !originVerification.verified) {
+      setError("Transaction signing is blocked because this site is not on the merchant's verified domain list.");
+      return;
+    }
     if (!consentSatisfied) {
       setError(
         "Please agree to the Terms of Service and billing authorization before connecting a wallet.",
@@ -1144,8 +1429,79 @@ export default function OrbitCheckout({
     setHandoverSession(null);
   };
 
+  // #355 — simulated settlement for sandbox mode. Resolves through the sandbox
+  // module only; no transaction is built, signed with a real wallet, or submitted.
+  const runSandboxSubscribe = async () => {
+    setError("");
+    setProcessing(true);
+    setConfirming(true);
+    try {
+      await dispatchSandboxSubscription({
+        planId: plan?.id || planId,
+        outcome: sandboxSettings.outcome,
+        delayMs: sandboxSettings.delayMs,
+        onTransition: setSandboxStatus,
+        onSuccess: (payload) => {
+          const subscriptionEventPayload = {
+            vaultId: payload.vaultId,
+            planId: payload.planId,
+            txHash: payload.txHash,
+            cadence: selectedCadence,
+            sandbox: true,
+          };
+          setReceipt({ vaultHash: payload.txHash, sandbox: true });
+          dispatch("orbit:subscribed", subscriptionEventPayload);
+          onSuccess?.(subscriptionEventPayload);
+        },
+        onError: (failure) => {
+          setError(failure.message);
+          dispatch("orbit:error", { message: failure.message });
+          onError?.(failure);
+        },
+      });
+    } finally {
+      setConfirming(false);
+      setProcessing(false);
+    }
+  };
+
   const subscribe = async () => {
+    if (sandbox) {
+      if (!validateForm()) return;
+      return runSandboxSubscribe();
+    }
+    if (originVerification.strict && !originVerification.verified) {
+      setError("Transaction signing is blocked because this site is not on the merchant's verified domain list.");
+      return;
+    }
+    if (!isOnline) {
+      setError('You are currently offline. Please reconnect to the internet to complete your subscription.');
+      return;
+    }
     if (!validateForm()) return;
+
+    if (captureEmail) {
+      const trimmed = (customerEmail || '').trim();
+      if (!trimmed) {
+        setEmailError('Please enter your email address for your subscription receipt.');
+        return;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+        setEmailError('Please enter a valid email address.');
+        return;
+      }
+      setEmailError('');
+      if (rememberEmail) {
+        try {
+          localStorage.setItem(REMEMBER_EMAIL_KEY, trimmed);
+        } catch {}
+      } else {
+        try {
+          localStorage.removeItem(REMEMBER_EMAIL_KEY);
+        } catch {}
+      }
+    }
+
     if (!consentSatisfied) {
       setError(
         "Please agree to the Terms of Service and billing authorization before subscribing.",
@@ -1176,8 +1532,21 @@ export default function OrbitCheckout({
         return;
       }
 
+      const planToUse = activePlan || plan;
+      const activeWallet = passkeyAdapter || StellarWalletsKit;
+      const preflight = await preflightPlan({
+        wallet: activeWallet,
+        address,
+        merchantAddress: planToUse.merchants.wallet_address,
+        amount: planToUse.usdc_amount,
+        intervalSeconds: planToUse.interval_seconds,
+        orbitContractId,
+        tokenContractId,
+        rpcUrl,
+        networkPassphrase,
+      });
       if (!isSwap) {
-        const current = await checkUsdcReadiness({ horizonUrl, address, asset: planCurrency, amount: plan.usdc_amount });
+        const current = await checkUsdcReadiness({ horizonUrl, address, asset: planCurrency, amount: planToUse.usdc_amount });
         setUsdcReadiness(current);
         if (current.status !== "ready") throw new Error(usdcReadinessMessage(current));
       }
@@ -1186,47 +1555,54 @@ export default function OrbitCheckout({
           "Waiting for a live swap quote. Try again in a moment.",
         );
       }
-      if (isSwap && !plan.swap_router_address) {
+      if (isSwap && !planToUse.swap_router_address) {
         throw new Error(
-          `${plan.merchants?.name || "This merchant"} does not accept ${selectedPayWith.code} yet. Choose ${PLAN_CURRENCY_CODE} to continue.`,
+          `${planToUse.merchants?.name || "This merchant"} does not accept ${selectedPayWith.code} yet. Choose ${PLAN_CURRENCY_CODE} to continue.`,
         );
       }
 
-      const activeWallet = passkeyAdapter || StellarWalletsKit;
+      // #299 + #368: with a promo or setup fee, initial authorization includes setup fee + first cycle
+      const baseAuthTerms = promoAuthorization(plan, appliedCoupon);
+      const authTerms = {
+        ...baseAuthTerms,
+        amount: initialAuthAmountWithSetupFee(baseAuthTerms.amount, setupFee),
+      };
+      // #299: with a promo, the vault and allowance follow the discounted schedule
+      const authTerms = promoAuthorization(planToUse, appliedCoupon);
       setConfirming(true);
       setConfirmingSeconds(60);
 
-      let hashes;
+let hashes;
       if (isSwap) {
         hashes = {
           approvalHash: null,
           vaultHash: await authorizeSwapPlan({
             wallet: activeWallet,
             address,
-            merchantAddress: plan.merchants.wallet_address,
-            amount: plan.usdc_amount,
-            intervalSeconds: plan.interval_seconds,
+            merchantAddress: planToUse.merchants.wallet_address,
+            amount: authTerms.amount,
+            intervalSeconds: planToUse.interval_seconds,
             orbitContractId,
             settlementTokenContractId: tokenContractId,
             rpcUrl,
             networkPassphrase,
-            billingCycles: 12,
+            billingCycles: authTerms.billingCycles,
             paymentTokenContractId: assetContractId(
               selectedPayWith,
               networkPassphrase,
             ),
-            routerAddress: plan.swap_router_address,
+            routerAddress: planToUse.swap_router_address,
             maxInputStroops: swapQuote.maxInputStroops,
             onSubmitted: ({ stage, hash }) => {
               localStorage.setItem(
                 PENDING_KEY,
-                JSON.stringify({ stage, hash, planId: plan.id || planId }),
+                JSON.stringify({ stage, hash, planId: planToUse.id || planId }),
               );
               savePendingSession({
                 hash,
                 stage,
-                planId: plan.id || planId,
-                merchantAddress: plan.merchant_address,
+                planId: planToUse.id || planId,
+                merchantAddress: planToUse.merchant_address,
               }); // #265
               setPending({ stage, hash });
             },
@@ -1239,9 +1615,10 @@ export default function OrbitCheckout({
         hashes = await authorizePlanAtomic({
           wallet: activeWallet,
           address,
-          merchantAddress: plan.merchants.wallet_address,
-          amount: plan.usdc_amount,
-          intervalSeconds: plan.interval_seconds,
+          merchantAddress: planToUse.merchants.wallet_address,
+          amount: authTerms.amount,
+          intervalSeconds: planToUse.interval_seconds,
+          billingCycles: authTerms.billingCycles,
           orbitContractId,
           tokenContractId,
           rpcUrl,
@@ -1249,13 +1626,14 @@ export default function OrbitCheckout({
           apiUrl,
           sponsorFees: true,
           includeTrustline: true,
+          baseFee: feeBreakdown.feePerOpStroops,
           onSubmitted: ({ stage, hash, sponsored }) => {
             localStorage.setItem(
               PENDING_KEY,
               JSON.stringify({
                 stage,
                 hash,
-                planId: plan.id || planId,
+                planId: planToUse.id || planId,
                 sponsored,
               }),
             );
@@ -1267,25 +1645,29 @@ export default function OrbitCheckout({
       } else {
         const preflight = await preflightPlan({
           address,
-          merchantAddress: plan.merchants.wallet_address,
-          amount: plan.usdc_amount,
-          intervalSeconds: plan.interval_seconds,
+          merchantAddress: planToUse.merchants.wallet_address,
+          amount: authTerms.amount,
+          intervalSeconds: planToUse.interval_seconds,
+          billingCycles: authTerms.billingCycles,
           orbitContractId,
           tokenContractId,
-          rpcUrl,
+          rpcUrl: activeRpcUrl,
           networkPassphrase,
+          baseFee: feeBreakdown.feePerOpStroops,
         });
         setFeeEstimate(preflight);
         hashes = await authorizePlan({
           wallet: activeWallet,
           address,
-          merchantAddress: plan.merchants.wallet_address,
-          amount: plan.usdc_amount,
-          intervalSeconds: plan.interval_seconds,
+          merchantAddress: planToUse.merchants.wallet_address,
+          amount: authTerms.amount,
+          intervalSeconds: planToUse.interval_seconds,
+          billingCycles: authTerms.billingCycles,
           orbitContractId,
           tokenContractId,
-          rpcUrl,
+          rpcUrl: activeRpcUrl,
           networkPassphrase,
+          baseFee: feeBreakdown.feePerOpStroops,
           preflight,
           onSubmitted: ({ stage, hash }) => {
             localStorage.setItem(
@@ -1299,14 +1681,21 @@ export default function OrbitCheckout({
         });
       }
 
+      const finalMetadata = {
+        ...formData,
+        ...(captureEmail && customerEmail.trim() ? { email: customerEmail.trim() } : {}),
+        ...(activeReferralCode ? { referral_code: activeReferralCode, referralCode: activeReferralCode } : {}),
+      };
+
       const response = await fetch(`${apiUrl}/subscriptions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           plan_id: plan.id || planId,
           customer_wallet_address: address,
-          metadata: formData,
+          metadata: finalMetadata,
           coupon_code: appliedCoupon?.code,
+          referral_code: activeReferralCode || undefined,
         }),
       });
 
@@ -1333,14 +1722,19 @@ export default function OrbitCheckout({
       localStorage.removeItem(PENDING_KEY);
       setPending(null);
       setReceipt(hashes);
-      dispatch("orbit:subscribed", {
+      const subscriptionEventPayload = {
         vaultId: subscription.vault_id || subscription.vaultId || subscription.id,
         subscriptionId: subscription.id,
-        planId: plan.id || planId,
+        planId: (planToUse && planToUse.id) || plan.id || planId,
         txHash: hashes.vaultHash,
-        metadata: formData,
+        metadata: finalMetadata,
+        referralCode: activeReferralCode || undefined,
         couponCode: appliedCoupon?.code,
-      });
+        cadence: selectedCadence,
+        ...(captureEmail && customerEmail.trim() ? { email: customerEmail.trim() } : {}),
+      };
+      dispatch('orbit:subscribed', subscriptionEventPayload);
+      onSuccess?.(subscriptionEventPayload);
     } catch (reason) {
       if (reason instanceof PendingTransactionError) {
         setPending({ stage: "transaction", hash: reason.hash });
@@ -1350,6 +1744,7 @@ export default function OrbitCheckout({
           "Authorization failed. No subscription was recorded.";
         setError(message);
         dispatch("orbit:error", { message });
+        onError?.({ code: "SUBSCRIBE_FAILED", message });
       }
     } finally {
       setConfirming(false);
@@ -1407,18 +1802,21 @@ export default function OrbitCheckout({
 
   const targetNetworkName =
     networkPassphrase === Networks.PUBLIC ? "Mainnet" : "Testnet";
-  const planAmountUsdc = (Number(plan.usdc_amount) / 10000000).toFixed(2);
+  const displayPlan = activePlan || plan;
+  const planAmountUsdc = (Number(displayPlan.usdc_amount) / 10000000).toFixed(2);
   const planIntervalDays = Math.max(
     1,
-    Math.round(Number(plan.interval_seconds) / 86400),
+    Math.round(Number(displayPlan.interval_seconds) / 86400),
   );
-  const couponDiscountPct = appliedCoupon
-    ? Math.round(
-        (Number(appliedCoupon.savings) /
-          Number(appliedCoupon.original_amount)) *
-          100,
-      )
-    : 0;
+  // #299: badge text and the allowance the subscriber is about to sign
+  const promoTerms = appliedCoupon ? formatPromoTerms(appliedCoupon) : null;
+  let promoAllowanceUsdc = null;
+  try {
+    const terms = appliedCoupon ? promoAuthorization(plan, appliedCoupon) : null;
+    if (terms) promoAllowanceUsdc = { total: (Number(terms.allowance) / 10000000).toFixed(2), cycles: terms.billingCycles };
+  } catch {
+    promoAllowanceUsdc = null;
+  }
 
   return (
     <section
@@ -1427,6 +1825,13 @@ export default function OrbitCheckout({
       style={{ ...styles.card, ...rootStyle }}
       aria-label="Orbit checkout"
     >
+      {sandbox && (
+        <SandboxToolbar
+          settings={sandboxSettings}
+          onChange={setSandboxSettings}
+          status={sandboxStatus}
+        />
+      )}
       <style>{`
         .orbit-checkout-root { isolation: isolate; }
         .orbit-checkout-root .orbit-fee, .orbit-checkout-root .orbit-pending, .orbit-checkout-root .orbit-wrong-network {
@@ -1453,6 +1858,10 @@ export default function OrbitCheckout({
           display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
           background: rgba(16, 185, 129, 0.12); color: #059669; vertical-align: middle;
         }
+        .orbit-checkout-root .orbit-wallet-detected-pill {
+          display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+          background: rgba(16, 185, 129, 0.12); color: #059669; vertical-align: middle;
+        }
         .orbit-checkout-root .orbit-price-original { color: var(--orbit-muted); text-decoration: line-through; font-weight: 500; font-size: 18px; margin-right: 8px; }
         .orbit-checkout-root .orbit-bridge-chains { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
         .orbit-checkout-root .orbit-bridge-address {
@@ -1472,36 +1881,173 @@ export default function OrbitCheckout({
         @media (prefers-reduced-motion: reduce) { .orbit-checkout-root { animation: none; } }
       `}</style>
 
+      {!originVerification.checking && !originVerification.verified && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          style={{
+            marginBottom: 16,
+            borderRadius: RADIUS.md,
+            border: "1px solid #dc2626",
+            background: "#fff1f2",
+            color: "#991b1b",
+            padding: "12px 14px",
+            fontSize: 13,
+            fontWeight: 700,
+            lineHeight: 1.4,
+          }}
+        >
+          ⚠️ Warning: This site is not on the verified domain list for this merchant.
+          {originVerification.strict && " Transaction signing is disabled by Strict Domain Enforcement."}
+        </div>
+      )}
+
       <div className={customClasses.header}>
         {logoUrl && <img src={logoUrl} alt={`${plan.merchants?.name || "Merchant"} logo`} style={{ width: "auto", maxWidth: 160, height: 48, objectFit: "contain", marginBottom: 12 }} />}
         <p style={styles.eyebrow}>{plan.merchants?.name || "Orbit merchant"}</p>
         <h2>{plan.name}</h2>
+        {activeReferralCode && (
+          <div
+            className="orbit-referral-pill"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              marginTop: 6,
+              padding: "4px 10px",
+              fontSize: 12,
+              fontWeight: 500,
+              color: "var(--orbit-accent, #6366f1)",
+              backgroundColor: "rgba(99, 102, 241, 0.08)",
+              border: "1px solid rgba(99, 102, 241, 0.25)",
+              borderRadius: "var(--orbit-radius, 6px)",
+            }}
+          >
+            <span>Referred by: <strong>{activeReferralCode}</strong></span>
+          </div>
+        )}
       </div>
 
-      {appliedCoupon ? (
-        <p style={styles.price}>
-          <span className="orbit-price-original">
-            $
-            {formatPlanAmount(
-              appliedCoupon.original_amount,
-              appliedCoupon.currency,
-            )}{" "}
-            {appliedCoupon.currency}
-          </span>
-          $
-          {formatPlanAmount(
-            appliedCoupon.discounted_amount,
-            appliedCoupon.currency,
-          )}{" "}
-          {appliedCoupon.currency}
-          <span className="orbit-discount-pill">
-            {couponDiscountPct}% OFF applied
-          </span>
-        </p>
+      {/* Cadence Switcher (#376) */}
+      {availableCadences.length > 1 && (
+        <div
+          role="radiogroup"
+          aria-label="Billing cadence"
+          className="orbit-cadence-toggle"
+          style={{
+            display: "inline-flex",
+            padding: 3,
+            background: "var(--orbit-surface-alt, rgba(0, 0, 0, 0.05))",
+            borderRadius: 8,
+            gap: 4,
+            margin: "12px 0 16px",
+            border: "1px solid var(--orbit-border, #e5e7eb)",
+          }}
+        >
+          {availableCadences.map((c) => {
+            const isSelected = selectedCadence === c;
+            const savings = getCadenceSavingsBadge(c);
+            return (
+              <button
+                key={c}
+                type="button"
+                role="radio"
+                aria-checked={isSelected}
+                onClick={() => setSelectedCadence(c)}
+                style={{
+                  border: 0,
+                  cursor: "pointer",
+                  borderRadius: 6,
+                  padding: "6px 12px",
+                  fontSize: 13,
+                  fontWeight: isSelected ? 600 : 500,
+                  background: isSelected ? "var(--orbit-surface, #ffffff)" : "transparent",
+                  color: isSelected ? "var(--orbit-text, #000000)" : "var(--orbit-muted, #6b7280)",
+                  boxShadow: isSelected ? "0 1px 3px rgba(0,0,0,0.1)" : "none",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  transition: "all 0.15s ease",
+                }}
+              >
+                <span>{formatCadenceLabel(c)}</span>
+                {savings && (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      fontWeight: 700,
+                      padding: "2px 6px",
+                      borderRadius: 999,
+                      background: "rgba(16, 185, 129, 0.15)",
+                      color: "#059669",
+                    }}
+                  >
+                    {savings}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {promoTerms ? (
+        <>
+          <p style={styles.price} aria-label={`${promoTerms.original} ${promoTerms.currency} reduced to ${promoTerms.discounted} ${promoTerms.currency} ${promoTerms.period}`}>
+            <s className="orbit-price-original">
+              {promoTerms.original} {promoTerms.currency}
+            </s>{" "}
+            {promoTerms.discounted} {promoTerms.currency}
+            <span className="orbit-discount-pill">
+              {promoTerms.badge} {promoTerms.period}
+            </span>
+          </p>
+          <p style={{ fontSize: 13, margin: "4px 0 0", color: "var(--orbit-muted, #6b7280)" }}>
+            Then {promoTerms.original} {promoTerms.currency} per cycle. You will be asked to approve the regular price when the promotion ends.
+            {promoAllowanceUsdc && (
+              <> This authorization allows up to {promoAllowanceUsdc.total} USDC over {promoAllowanceUsdc.cycles} {promoAllowanceUsdc.cycles === 1 ? "cycle" : "cycles"}.</>
+            )}
+          </p>
+        </>
       ) : (
         <p style={styles.price}>${planAmountUsdc} USDC</p>
       )}
       <p>Billed every {planIntervalDays} days</p>
+      {(() => {
+        const feeBreakdownSummary = calculateSetupFeeBreakdown({
+          recurringAmountUsdc: promoTerms ? Number(promoTerms.discounted) : Number(planAmountUsdc),
+          setupFee,
+          intervalSeconds: plan?.interval_seconds,
+        });
+        if (!feeBreakdownSummary.hasSetupFee) return null;
+        return (
+          <div
+            data-testid="orbit-setup-fee-breakdown"
+            style={{
+              margin: "12px 0",
+              padding: "12px 14px",
+              borderRadius: "var(--orbit-radius)",
+              border: "1px solid var(--orbit-border)",
+              background: "rgba(99, 102, 241, 0.04)",
+              fontSize: 13,
+              lineHeight: 1.6,
+            }}
+          >
+            <div>{feeBreakdownSummary.lines.setupFee}</div>
+            <div style={{ color: "var(--orbit-muted)" }}>{feeBreakdownSummary.lines.recurring}</div>
+            <div
+              style={{
+                marginTop: 6,
+                paddingTop: 6,
+                borderTop: "1px solid var(--orbit-border)",
+                fontWeight: 700,
+              }}
+            >
+              {feeBreakdownSummary.lines.totalDueToday}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Coupon code (#222) */}
       {!receipt && (
@@ -1512,16 +2058,13 @@ export default function OrbitCheckout({
               className="orbit-coupon-toggle"
               onClick={() => setCouponOpen(true)}
             >
-              Have a coupon code?
+              Have a promo code?
             </button>
           )}
           {appliedCoupon && (
             <p style={{ fontSize: 13, color: "var(--orbit-text)", margin: 0 }}>
-              Coupon <strong>{appliedCoupon.code}</strong> applied
-              {appliedCoupon.duration_months > 1
-                ? ` for ${appliedCoupon.duration_months} months`
-                : ""}
-              .{" "}
+              Promo <strong>{appliedCoupon.code}</strong> applied{" "}
+              {promoTerms?.period}.{" "}
               <button
                 type="button"
                 className="orbit-coupon-toggle"
@@ -1535,8 +2078,10 @@ export default function OrbitCheckout({
             <div className="orbit-coupon-row">
               <input
                 type="text"
-                placeholder="Coupon code"
-                aria-label="Coupon code"
+                placeholder="Promo code"
+                aria-label="Promo code"
+                aria-invalid={couponError ? "true" : "false"}
+                aria-describedby={couponError ? "orbit-promo-error" : undefined}
                 value={couponCode}
                 onChange={(e) => {
                   setCouponCode(e.target.value);
@@ -1571,7 +2116,7 @@ export default function OrbitCheckout({
             </div>
           )}
           {couponError && (
-            <div className="orbit-field-error" role="alert">
+            <div id="orbit-promo-error" className="orbit-field-error" role="alert">
               {couponError}
             </div>
           )}
@@ -1807,6 +2352,62 @@ export default function OrbitCheckout({
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Custom Receipt Email Capture (#311) */}
+      {captureEmail && !receipt && (
+        <div className="orbit-field" style={{ marginTop: 16, marginBottom: 16 }}>
+          <label htmlFor="orbit-receipt-email">
+            Receipt Email Address <span style={{ color: 'var(--orbit-error)' }}>*</span>
+          </label>
+          <input
+            id="orbit-receipt-email"
+            type="email"
+            placeholder="you@example.com"
+            value={customerEmail}
+            onChange={(e) => {
+              setCustomerEmail(e.target.value);
+              if (emailError) setEmailError('');
+            }}
+            disabled={processing || confirming || !isOnline}
+            autoComplete="email"
+          />
+          {emailError && (
+            <div className="orbit-field-error" role="alert">
+              {emailError}
+            </div>
+          )}
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', fontSize: '12px', color: 'var(--orbit-muted)', cursor: 'pointer', fontWeight: 'normal' }}>
+            <input
+              type="checkbox"
+              checked={rememberEmail}
+              onChange={(e) => setRememberEmail(e.target.checked)}
+              disabled={processing || confirming}
+              style={{ width: 'auto', margin: 0 }}
+            />
+            Remember my email for future checkouts
+          </label>
+        </div>
+      )}
+
+      {/* Offline Warning Banner (#310) */}
+      {!isOnline && (
+        <div role="alert" className="orbit-offline-banner" style={{
+          margin: '16px 0',
+          padding: '12px 14px',
+          border: '1px solid #ef4444',
+          borderRadius: 'var(--orbit-radius)',
+          background: actualTheme === 'dark' ? 'rgba(239, 68, 68, 0.15)' : '#fef2f2',
+          color: actualTheme === 'dark' ? '#fca5a5' : '#991b1b',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+            <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#ef4444', display: 'inline-block' }} />
+            <strong style={{ fontSize: '13px' }}>Network Connection Unavailable</strong>
+          </div>
+          <p style={{ margin: 0, fontSize: '12px', lineHeight: 1.4 }}>
+            You are currently offline. Authorization cannot proceed until internet connectivity is restored.
+          </p>
         </div>
       )}
 
@@ -2048,6 +2649,60 @@ export default function OrbitCheckout({
               </strong>{" "}
               {address.slice(0, 8)}...{address.slice(-5)}
             </p>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
+                marginBottom: 8,
+              }}
+            >
+              <p style={{ margin: 0 }}>
+                <strong>
+                  {isDemo
+                    ? "Demo address"
+                    : isSessionKey
+                      ? "⚡ Smart Wallet Session"
+                      : passkeyAdapter
+                        ? "Passkey account"
+                        : "Wallet"}
+                  :
+                </strong>{" "}
+                <span className="orbit-connected-address">
+                  {address.slice(0, 8)}...{address.slice(-5)}
+                </span>
+              </p>
+              {!isDemo && (
+                <button
+                  type="button"
+                  className="orbit-switch-account-btn"
+                  onClick={async () => {
+                    const savedWallet = localStorage.getItem(STORAGE_KEY);
+                    await promptWalletAccountSwitch({
+                      walletId: savedWallet,
+                      onSuccess: handleAccountChange,
+                      onOpenSelector: () => setShowWallets(true),
+                      onError: (errMsg) => setError(errMsg),
+                    });
+                  }}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "var(--orbit-accent, #6366f1)",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    textDecoration: "underline",
+                    padding: "2px 4px",
+                  }}
+                  aria-label="Switch Account"
+                >
+                  Switch Account
+                </button>
+              )}
+            </div>
             {isSessionKey && (
               <div
                 style={{
@@ -2070,11 +2725,158 @@ export default function OrbitCheckout({
                 </span>
               </div>
             )}
-            {isDemo && (
-              <p role="note">
-                Demo mode never signs transactions or creates a subscription.
-              </p>
+            {isDemo && <p role="note">Demo mode never signs transactions or creates a subscription.</p>}
+            {termsUrl || privacyUrl && (
+              <div style={{ marginTop: 12, padding: 12, background: 'var(--orbit-surface)', border: '1px solid var(--orbit-border)', borderRadius: 'var(--orbit-radius)', fontSize: 12 }}>
+                <p style={{ marginBottom: 8, color: 'var(--orbit-text)' }}>
+                  {termsUrl ? <span style={{ color: 'var(--orbit-link)' }} onClick={() => window.open(termsUrl, '_blank') }>Terms of Service</span> : ''}
+                  {privacyUrl ? <span style={{ marginLeft: 12, color: 'var(--orbit-link)' }} onClick={() => window.open(privacyUrl, '_blank') }>Privacy Policy</span> : ''}
+                </p>
+                <label style={{ display: 'block', marginTop: 8, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={agreedToTerms}
+                    onChange={(e) => setAgreedToTerms(e.target.checked)}
+                    style={{ transform: 'scale(1.2)', marginRight: 4 }}
+                  />
+                  I agree to the {"terms and conditions"} required to complete the subscription.
+                </label>
+              </div>
             )}
+
+            {/* Network Status & Dynamic Fee Breakdown (#Task 1) */}
+            {!isDemo && (
+              <div className="orbit-fee-section" style={{ marginBottom: 14 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                  <span style={{ fontSize: 12, color: "var(--orbit-muted)", fontWeight: 500 }}>Stellar Network:</span>
+                  <span
+                    className="orbit-network-status-badge"
+                    data-testid="network-status-badge"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: "3px 8px",
+                      borderRadius: "999px",
+                      background: feeStats.isCongested ? "rgba(245, 158, 11, 0.15)" : "rgba(16, 185, 129, 0.12)",
+                      color: feeStats.isCongested ? "#b45309" : "#047857",
+                      border: feeStats.isCongested ? "1px solid rgba(245, 158, 11, 0.3)" : "1px solid rgba(16, 185, 129, 0.2)",
+                    }}
+                  >
+                    {feeStats.badge}
+                  </span>
+                </div>
+
+                {feeStats.isCongested && (
+                  <div
+                    role="alert"
+                    className="orbit-congestion-warning"
+                    style={{
+                      background: "rgba(245, 158, 11, 0.1)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                      borderRadius: "var(--orbit-radius)",
+                      padding: "10px 12px",
+                      marginBottom: 10,
+                      fontSize: 12,
+                      textAlign: "left",
+                      color: "#92400e",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    <strong>High Network Traffic:</strong> Transactions with standard fees may be delayed.
+                    Suggested fee adjustment: <strong>+{feeStats.feeBumpStroops} stroops</strong> (+{(feeStats.feeBumpStroops / 10000000).toFixed(7)} XLM) for guaranteed next-ledger inclusion.
+                  </div>
+                )}
+
+                {/* Fee bid selection */}
+                <div
+                  className="orbit-fee-bid-selection"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 8,
+                    marginBottom: 10,
+                  }}
+                >
+                  <button
+                    type="button"
+                    style={{
+                      padding: "8px",
+                      borderRadius: "var(--orbit-radius)",
+                      border: feeBidType === "recommended" ? "2px solid var(--orbit-accent)" : "1px solid rgba(0,0,0,0.15)",
+                      background: feeBidType === "recommended" ? "rgba(99, 102, 241, 0.08)" : "transparent",
+                      textAlign: "left",
+                      cursor: "pointer",
+                      fontSize: 11,
+                    }}
+                    onClick={() => setFeeBidType("recommended")}
+                  >
+                    <div style={{ fontWeight: 600, color: "var(--orbit-text)" }}>
+                      Recommended {feeStats.isCongested ? "(Surge Boost)" : ""}
+                    </div>
+                    <div style={{ color: "var(--orbit-muted)", fontSize: 10, marginTop: 2 }}>
+                      {feeStats.recommendedFeeStroops} stroops (~{feeStats.recommendedFeeXlm} XLM)
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    style={{
+                      padding: "8px",
+                      borderRadius: "var(--orbit-radius)",
+                      border: feeBidType === "standard" ? "2px solid var(--orbit-accent)" : "1px solid rgba(0,0,0,0.15)",
+                      background: feeBidType === "standard" ? "rgba(99, 102, 241, 0.08)" : "transparent",
+                      textAlign: "left",
+                      cursor: "pointer",
+                      fontSize: 11,
+                    }}
+                    onClick={() => setFeeBidType("standard")}
+                  >
+                    <div style={{ fontWeight: 600, color: "var(--orbit-text)" }}>Standard Base Fee</div>
+                    <div style={{ color: "var(--orbit-muted)", fontSize: 10, marginTop: 2 }}>
+                      {feeStats.standardFeeStroops} stroops (~{feeStats.standardFeeXlm} XLM)
+                    </div>
+                  </button>
+                </div>
+
+                {/* Network Fee Breakdown */}
+                <div
+                  className="orbit-fee-breakdown"
+                  style={{
+                    background: "rgba(0, 0, 0, 0.03)",
+                    border: "1px solid rgba(0, 0, 0, 0.08)",
+                    borderRadius: "var(--orbit-radius)",
+                    padding: "8px 10px",
+                    fontSize: 11,
+                    textAlign: "left",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3 }}>
+                    <span style={{ color: "var(--orbit-muted)" }}>Base Bid ({feeBreakdown.operationsCount} op{feeBreakdown.operationsCount > 1 ? "s" : ""}):</span>
+                    <span>~{feeBreakdown.baseFeeTotalXlm} XLM</span>
+                  </div>
+                  {feeStats.isCongested && feeBidType === "recommended" && (
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 3, color: "#b45309" }}>
+                      <span>Surge Fee Adjustment:</span>
+                      <span>+{feeBreakdown.surgeBumpTotalXlm} XLM</span>
+                    </div>
+                  )}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      paddingTop: 4,
+                      marginTop: 3,
+                      borderTop: "1px dashed rgba(0, 0, 0, 0.12)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span>Total Estimated Fee:</span>
+                    <span>{feeBreakdown.totalFeeStroops} stroops (~{feeBreakdown.totalFeeXlm} XLM)</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <button
               className={customClasses.button}
               style={{
@@ -2091,17 +2893,21 @@ export default function OrbitCheckout({
               onClick={subscribe}
               title={!isSwap && !isDemo ? (usdcCheckError || usdcReadinessMessage(usdcReadiness) || undefined) : undefined}
             >
-              {processing
-                ? "Preparing transaction..."
-                : !consentSatisfied
-                  ? "Agree to terms to continue"
+              {!isOnline
+                ? "Network Connection Unavailable"
+                : processing
+                  ? "Preparing transaction..."
                   : isWrongNetwork
                     ? `Switch to ${targetNetworkName} to continue`
-                    : isDemo
-                      ? "Preview success state"
-                      : isSessionKey
-                        ? "1-Click Subscribe (Zero Gas)"
-                        : "Subscribe & Approve"}
+                    : !consentSatisfied
+                      ? "Agree to terms to continue"
+                      : isDemo
+                        ? "Preview success state"
+                        : passkeyAdapter
+                          ? "Sign with Passkey"
+                          : isSessionKey
+                            ? "1-Click Subscribe (Zero Gas)"
+                            : "Subscribe & Approve"}
             </button>
             <button style={styles.cancel} onClick={handleOpenWallets}>
               Switch wallet
@@ -2111,6 +2917,15 @@ export default function OrbitCheckout({
             </button>
           </>
         ) : (
+          <>
+          <button
+            className={customClasses.button}
+            style={{ ...styles.button, opacity: !isOnline ? 0.6 : 1 }}
+            disabled={!isOnline}
+            onClick={handleOpenWallets}
+          >
+            {!isOnline ? 'Network Connection Unavailable' : 'Connect wallet'}
+          </button>
           <div>
             <button
               className={customClasses.button}
@@ -2130,12 +2945,12 @@ export default function OrbitCheckout({
               >
                 {handoverBusy
                   ? "Creating secure QR session…"
-                  : "Scan with Mobile Wallet"}
+                  : "📱 Mobile Wallet (Scan QR)"}
               </button>
             )}
           </div>
-        ))
-      )}
+          </>
+        )))}
 
       {error && (
         <p role="alert" style={styles.error}>
@@ -2154,6 +2969,36 @@ export default function OrbitCheckout({
           style={styles.dialog}
         >
           <h3 id="wallet-title">Choose Payment Method</h3>
+          {quickConnectWallet && (
+            <button
+              data-testid={`wallet-quick-connect-${quickConnectWallet[0]}`}
+              style={{
+                ...styles.wallet,
+                borderColor: "var(--orbit-accent)",
+                background: "rgba(99, 102, 241, 0.1)",
+                marginBottom: 12,
+              }}
+              disabled={!consentSatisfied}
+              onClick={() => connect(quickConnectWallet[0])}
+            >
+              <span
+                style={{
+                  fontWeight: 700,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                ⚡ Quick connect with {quickConnectWallet[1]}
+                <span className="orbit-wallet-detected-pill">
+                  {DETECTED_BADGE_LABEL}
+                </span>
+              </span>
+              <small style={{ display: "block", color: "var(--orbit-muted)" }}>
+                Detected automatically — connect in one click
+              </small>
+            </button>
+          )}
           {!incomingChannelId && !isMobile && (
             <button
               style={{ ...styles.wallet, borderColor: "var(--orbit-accent)" }}
@@ -2162,7 +3007,7 @@ export default function OrbitCheckout({
             >
               {handoverBusy
                 ? "Creating secure QR session…"
-                : "📱 Scan with Mobile Wallet"}
+                : "📱 Mobile Wallet (Scan QR)"}
               <small style={{ display: "block", color: "var(--orbit-muted)" }}>
                 Continue in LOBSTR or Albedo on your phone
               </small>
@@ -2247,7 +3092,7 @@ export default function OrbitCheckout({
             </button>
           )}
 
-          {/* Biometric Passkey Option */}
+          {/* Biometric Passkey Option (#309) */}
           {hasPasskey && (
             <button
               style={{
@@ -2259,6 +3104,10 @@ export default function OrbitCheckout({
               disabled={!consentSatisfied}
               onClick={connectPasskey}
             >
+              <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span>🔑 Sign with Passkey</span>
+              </div>
+              <small style={{ color: 'var(--orbit-muted)' }}>1-touch biometric authorization (Touch ID, Face ID, Windows Hello)</small>
               <div
                 style={{
                   fontWeight: 700,
@@ -2291,16 +3140,37 @@ export default function OrbitCheckout({
             </div>
           )}
 
-          {extensionWalletChoices.map(([id, name]) => (
-            <button
-              key={id}
-              style={styles.wallet}
-              disabled={!consentSatisfied}
-              onClick={() => connect(id)}
-            >
-              {name}
-            </button>
-          ))}
+          {prioritizedWalletChoices.map(([id, name]) => {
+            const detected = detectedWalletIds.includes(id);
+            return (
+              <button
+                key={id}
+                data-testid={`wallet-option-${id}`}
+                data-detected={detected ? "true" : undefined}
+                style={
+                  detected
+                    ? {
+                        ...styles.wallet,
+                        borderColor: "var(--orbit-accent)",
+                        background: "rgba(99, 102, 241, 0.06)",
+                      }
+                    : styles.wallet
+                }
+                disabled={!consentSatisfied}
+                onClick={() => connect(id)}
+              >
+                {name}
+                {detected && (
+                  <span
+                    className="orbit-wallet-detected-pill"
+                    data-testid={`wallet-detected-${id}`}
+                  >
+                    {DETECTED_BADGE_LABEL}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
           {demo && (
             <button
@@ -2322,6 +3192,7 @@ export default function OrbitCheckout({
             onClick={() => {
               setShowWallets(false);
               dispatch("orbit:close");
+              onClose?.();
             }}
           >
             Cancel
@@ -2425,6 +3296,84 @@ export default function OrbitCheckout({
             </button>
           )}
         </div>
+      )}
+
+      {/* Network status & RPC latency footer pill (#369) */}
+      {!sandbox && (
+        <footer
+          style={{
+            marginTop: 18,
+            paddingTop: 10,
+            borderTop: "1px solid var(--orbit-border)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            fontSize: 11,
+            color: "var(--orbit-muted)",
+            position: "relative",
+          }}
+        >
+          <span>
+            {rpcLatencyState.usedFallback ? "Soroban RPC (backup)" : "Soroban RPC"}
+          </span>
+          <button
+            type="button"
+            data-testid="orbit-rpc-latency-pill"
+            aria-label={`Network latency: ${rpcLatencyState.status.label}`}
+            title={rpcLatencyState.status.tooltip}
+            onClick={() => setLatencyTooltipOpen((open) => !open)}
+            onMouseEnter={() => {
+              if (rpcLatencyState.status.elevated) setLatencyTooltipOpen(true);
+            }}
+            onMouseLeave={() => setLatencyTooltipOpen(false)}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "2px 8px",
+              borderRadius: 999,
+              border: "1px solid var(--orbit-border)",
+              background: "transparent",
+              color: "var(--orbit-text)",
+              fontSize: 11,
+              fontFamily: "monospace",
+              cursor: "pointer",
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: rpcLatencyState.status.dot,
+                display: "inline-block",
+              }}
+            />
+            <span>{rpcLatencyState.status.label}</span>
+          </button>
+          {latencyTooltipOpen && rpcLatencyState.status.elevated && (
+            <div
+              role="tooltip"
+              style={{
+                position: "absolute",
+                right: 0,
+                bottom: 30,
+                maxWidth: 260,
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "#111827",
+                color: "#f9fafb",
+                fontSize: 11,
+                lineHeight: 1.4,
+                boxShadow: "0 6px 20px rgba(0,0,0,0.2)",
+                zIndex: 5,
+              }}
+            >
+              {rpcLatencyState.status.tooltip}
+            </div>
+          )}
+        </footer>
       )}
     </section>
   );

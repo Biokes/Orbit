@@ -280,8 +280,32 @@ CREATE INDEX IF NOT EXISTS exchange_rates_pair_fetched_at_idx
 -- Backend-only: service role bypasses RLS, no public policy is defined.
 ALTER TABLE exchange_rates ENABLE ROW LEVEL SECURITY;
 
--- Atomically claims an idempotency key. Returns {"claimed": true, "record": ...}
--- when the caller now owns the key and must execute the request, or
+-- 10. Invoices Table
+-- Stores billing invoices for merchant subscriptions, with cryptographic
+-- verification signatures and PDF watermark data for document integrity.
+CREATE TABLE invoices (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    invoice_id VARCHAR(255) NOT NULL UNIQUE,
+    amount NUMERIC NOT NULL,
+    currency VARCHAR(32) NOT NULL DEFAULT 'USDC',
+    status VARCHAR(50) NOT NULL DEFAULT 'pending', -- 'pending', 'paid', 'cancelled', 'expired'
+    merchant_address VARCHAR(255) NOT NULL,
+    timestamp TIMESTAMP WITH TIME ZONE NOT NULL,
+    verification_hash VARCHAR(64) NOT NULL, -- SHA-256 hex digest of invoice params
+    verification_status VARCHAR(50) NOT NULL DEFAULT 'verified', -- 'verified', 'tampered', 'invalid_signature'
+    pdf_watermark TEXT, -- Embedded watermark data (QR code + merchant info)
+    signed_pdf_url TEXT, -- URL to the signed PDF document
+    settled_at TIMESTAMP WITH TIME ZONE,
+    settlement_transaction VARCHAR(255),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX idx_invoices_merchant_id ON invoices (merchant_id);
+CREATE INDEX idx_invoices_status ON invoices (status);
+CREATE INDEX idx_invoices_invoice_id ON invoices (invoice_id);
+
+-- 11. Tax Transactions Table
 -- {"claimed": false, "record": ...} with the existing record otherwise.
 -- An existing record is taken over only when it has expired, or when it belongs to
 -- the same request (path + body hash) and either failed or was abandoned
@@ -495,6 +519,11 @@ CREATE POLICY "Allow public read access to merchants for checkout"
 
 CREATE POLICY "Allow public read access to plans for checkout"
     ON plans FOR SELECT
+    USING (true);
+
+-- Allow public read access to invoices for checkout verification
+CREATE POLICY "Allow public read access to invoices for verification"
+    ON invoices FOR SELECT
     USING (true);
 
 -- No public policies for subscriptions, idempotency_keys, billing_locks, api_keys, audit_logs, webhooks, or webhook_deliveries:
@@ -970,11 +999,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON contract_state_snapshots TO service_role
 
 -- 11. Webhook Incident Alert Channels (#189)
 -- Per-merchant destinations for endpoint incident and recovery alerts.
--- config holds { webhook_url } for slack, { routing_key } for pagerduty, { email } for email.
+-- config holds destination-specific settings, including Discord webhook URLs
+-- and Telegram chat IDs for automated delivery-failure alerts.
 CREATE TABLE IF NOT EXISTS webhook_alert_channels (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
-    type VARCHAR(20) NOT NULL CHECK (type IN ('slack', 'pagerduty', 'email')),
+    type VARCHAR(20) NOT NULL CHECK (type IN ('slack', 'pagerduty', 'email', 'discord', 'telegram')),
     config JSONB NOT NULL,
     active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
@@ -1112,4 +1142,34 @@ ALTER TABLE subscription_credentials ENABLE ROW LEVEL SECURITY;
 ALTER TABLE credential_revocations ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE subscription_credentials, credential_revocations FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON subscription_credentials, credential_revocations TO service_role;
+
+-- 15. Escrow disputes & audit log
+CREATE TABLE IF NOT EXISTS escrow_disputes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    contract_id VARCHAR(255) NOT NULL,
+    escrow_id VARCHAR(255) NOT NULL,
+    merchant_id UUID REFERENCES merchants(id) ON DELETE CASCADE,
+    employer_address VARCHAR(255),
+    contractor_address VARCHAR(255),
+    arbiter_address VARCHAR(255),
+    actor_address VARCHAR(255) NOT NULL,
+    event_type VARCHAR(50) NOT NULL,
+    status VARCHAR(50) NOT NULL,
+    disputed_balance NUMERIC NOT NULL DEFAULT 0,
+    disputed_balance_units NUMERIC NOT NULL DEFAULT 0,
+    ledger_sequence BIGINT NOT NULL,
+    transaction_hash VARCHAR(255),
+    resolution_url TEXT,
+    timeline JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS escrow_disputes_contract_escrow_idx ON escrow_disputes (contract_id, escrow_id);
+CREATE INDEX IF NOT EXISTS escrow_disputes_merchant_id_idx ON escrow_disputes (merchant_id);
+
+ALTER TABLE escrow_disputes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE escrow_disputes FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON escrow_disputes TO service_role;
+
 

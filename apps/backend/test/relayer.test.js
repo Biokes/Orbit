@@ -15,7 +15,7 @@ import {
 
 // relayer.js loads the SDK's CommonJS build; XDR values from its ESM build are different
 // classes and fail its type checks, so the tests must share the same copy
-const { Keypair, StrKey, Account, Networks, FeeBumpTransaction, authorizeInvocation, Asset, Operation, TransactionBuilder, BASE_FEE } = createRequire(import.meta.url)('@stellar/stellar-sdk');
+const { Keypair, StrKey, Account, Networks, FeeBumpTransaction, authorizeInvocation } = createRequire(import.meta.url)('@stellar/stellar-sdk');
 
 const CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32, 3));
 const LATEST_LEDGER = 500;
@@ -323,6 +323,27 @@ describe('Relayer building blocks', () => {
     expect(server.getAccount).toHaveBeenCalledTimes(2);
   });
 
+  it('shares committed source sequences between workers using Redis', async () => {
+    const pk = Keypair.random().publicKey();
+    const values = new Map();
+    const redisClient = {
+      get: vi.fn(async (key) => values.get(key) ?? null),
+      set: vi.fn(async (key, value) => {
+        values.set(key, String(value));
+        return 'OK';
+      }),
+      del: vi.fn(async (key) => values.delete(key)),
+    };
+    const server = { getAccount: vi.fn(async () => new Account(pk, '7')) };
+    const workerOne = new SequenceManager(server, redisClient);
+    const workerTwo = new SequenceManager(server, redisClient);
+
+    expect((await workerOne.account(pk)).sequenceNumber()).toBe('7');
+    await workerOne.commit(pk, '8');
+    expect((await workerTwo.account(pk)).sequenceNumber()).toBe('8');
+    expect(server.getAccount).toHaveBeenCalledTimes(1);
+  });
+
   it('ChannelPool queues callers in order and times out with relayer_busy', async () => {
     const a = Keypair.random();
     const pool = new ChannelPool([a], { queueTimeoutMs: 20 });
@@ -545,27 +566,8 @@ describe('Relay routes', () => {
     expect(res.body.code).toBe('relayer_unavailable');
   });
 
-  it('sponsors an atomic transaction on behalf of checkout widget (#169)', async () => {
-    const dummyKeypair = Keypair.random();
-    const sourceAccount = new Account(dummyKeypair.publicKey(), '100');
-    const innerTx = new TransactionBuilder(sourceAccount, { fee: BASE_FEE, networkPassphrase: Networks.TESTNET })
-      .addOperation(Operation.payment({
-        destination: Keypair.random().publicKey(),
-        asset: Asset.native(),
-        amount: '1',
-      }))
-      .setTimeout(60)
-      .build();
-    innerTx.sign(dummyKeypair);
-
-    const res = await request(app)
-      .post('/relay/sponsor-transaction')
-      .send({ tx_xdr: innerTx.toXDR(), network_passphrase: Networks.TESTNET });
-
-    expect(res.status).toBe(200);
-    expect(res.body.sponsored).toBe(true);
-    expect(res.body.sponsorAddress).toBe(app.locals.relayer.sponsorAddress);
-  });
+  // Sponsoring arbitrary transactions (#169) let anyone spend relayer fees; the route
+  // now enforces the #297 sponsorship policy. See test/relayer-sponsor.test.js.
 
   it('rejects sponsorship request with 400 when tx_xdr is missing', async () => {
     const res = await request(app)
@@ -573,6 +575,7 @@ describe('Relay routes', () => {
       .send({});
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe('tx_xdr is required');
+    expect(res.body.code).toBe('invalid_request');
+    expect(res.body.error).toContain('signed_tx_xdr is required');
   });
 });

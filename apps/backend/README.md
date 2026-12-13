@@ -36,7 +36,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `API_KEY_RATE_LIMIT_MAX` | Legacy name for the free tier quota, used when `API_KEY_FREE_TIER_LIMIT` is unset | `60` |
 | `IP_RATE_LIMIT_MAX` | Requests per window allowed for each client IP on every route (defaults to 300) | `300` |
 | `TRUST_PROXY` | Express `trust proxy` setting; set when behind a load balancer so rate limiting sees the client IP | `1` |
-| `REDIS_URL` | Redis shared by all API instances for rate limits and reputation; unset keeps them in memory per process | `redis://localhost:6379` |
+| `REDIS_URL` | Redis shared by all API instances for rate limits, reputation, webhook alert throttling, and relayer sequence locks; unset keeps coordination in memory per process | `redis://localhost:6379` |
 | `REDIS_COMMAND_TIMEOUT_MS` | Redis command timeout before a request falls back to in-memory limits (defaults to 250) | `250` |
 | `RATE_LIMIT_REDIS_RETRY_MS` | How long to stay on the in-memory fallback after a Redis failure (defaults to 5000) | `5000` |
 | `RATE_LIMIT_REDIS_PREFIX` | Key prefix for rate limit data in Redis (defaults to `orbit:rl:`) | `orbit:rl:` |
@@ -50,7 +50,16 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `RELAYER_MAX_ATTEMPTS` | Submission attempts on `txBadSeq` / `TRY_AGAIN_LATER` (defaults to 3) | `3` |
 | `RELAYER_QUEUE_TIMEOUT_MS` | Longest a relay waits for a free channel before `503` (defaults to 30000) | `30000` |
 | `RELAYER_AUTH_VALIDITY_LEDGERS` | Ledgers a prepared merchant authorization remains signable (defaults to 100, ~8 minutes) | `100` |
+| `RECURRING_PULLS_ENABLED` | Starts the recurring pull daemon only when explicitly set to `true`; requires the relayer and the recurring-pull migration | `false` |
+| `RECURRING_PULL_SIGNER_URL` | HTTPS endpoint for the merchant-controlled signer/HSM gateway; receives a scoped pull authorization, never a private key | `https://signer.example/sign` |
+| `RECURRING_PULL_SIGNER_TOKEN` | Bearer token used to authenticate requests to the configured signer | `******` |
+| `RECURRING_PULL_INTERVAL_MS` | Delay between daemon scans (defaults to 30000 ms) | `30000` |
+| `RECURRING_PULL_MAX_ATTEMPTS` | Maximum submission attempts per cycle, including the first attempt (defaults to 4) | `4` |
 | `RELAYER_RATE_LIMIT_MAX` / `RELAYER_RATE_LIMIT_WINDOW_MS` | Relay requests allowed per merchant per window (defaults to 10 per 60000 ms) | `10` |
+| `RELAYER_MAX_BASE_FEE_STROOPS` | Highest inclusion fee per operation the relayer offers when sponsoring a subscriber transaction, however congested the network (defaults to 10000) | `10000` |
+| `RELAYER_ALLOWED_TOKEN_CONTRACTS` | Comma-separated token contracts a sponsored vault may use and `approve` may be called on (defaults to `USDC_CONTRACT_ID`). With neither set, nothing is sponsored | `C...,C...` |
+| `RELAYER_ALLOWED_TRUSTLINE_ASSETS` | Comma-separated `CODE:ISSUER` assets a sponsored transaction may add a trustline for (defaults to none) | `USDC:GA5Z...` |
+| `RELAYER_SPONSOR_RATE_LIMIT_MAX` / `RELAYER_SPONSOR_RATE_LIMIT_WINDOW_MS` | `POST /api/relayer/sponsor` requests allowed per client IP per window (defaults to 5 per 60000 ms) | `5` |
 | `ORACLE_SYNC_INTERVAL_MS` | Background worker refresh interval for the fiat → USDC rate cache (defaults to 300000 = 5 min) | `300000` |
 | `ORACLE_SLIPPAGE_TOLERANCE_BPS` | Maximum rate movement from a subscription's quoted rate that a fiat pull may settle at (defaults to 200 = 2%) | `200` |
 | `ORACLE_FETCH_TIMEOUT_MS` | Price feed request timeout in milliseconds (defaults to 6000) | `6000` |
@@ -58,8 +67,12 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and configure:
 | `SPLIT_TOKEN_CONTRACT_ID` | Stellar Asset Contract used for split payouts; falls back to `USDC_CONTRACT_ID` | `C...` |
 | `PRICE_INDEXATION_INTERVAL_MS` | Delay between price indexation worker runs (defaults to 900000 = 15 min) | `900000` |
 | `METRICS_TOKEN` | Bearer token required by `GET /metrics`; when unset the endpoint answers 403 | `a-long-random-token` |
+| `RPC_LAG_POLL_INTERVAL_MS` | How often the RPC sync monitor compares the Soroban RPC ledger with Horizon (defaults to 10000) | `10000` |
+| `REQUIRE_REQUEST_SIGNATURES` | When `true`, `POST /plans`, `/trigger-pull` and `/submit-pull` reject requests without `X-Orbit-Request-Signature` | `true` |
 | `WEBHOOK_MAX_ATTEMPTS` | Delivery attempts before a webhook goes to the dead-letter queue (defaults to 5) | `5` |
 | `WEBHOOK_RETRY_BASE_MS` / `WEBHOOK_RETRY_MAX_MS` | Base and maximum retry backoff; delays double per attempt with jitter (defaults to 30000 / 1800000) | `30000` |
+| `TELEGRAM_BOT_TOKEN` | Telegram bot token used for configured webhook-failure alert channels | `123456:bot-token` |
+| `RELAYER_SEQUENCE_LOCK_TTL_MS` | Redis lease duration for serializing submissions from a source account (defaults to 600000) | `600000` |
 | `DEV_FRIENDBOT_URL` | Friendbot used by `POST /api/dev/fund` (defaults to the public testnet Friendbot) | `https://friendbot.stellar.org` |
 | `DEV_FUND_HORIZON_URL` | Horizon used for the dev USDC trustline (defaults to `HORIZON_URL`, else testnet Horizon) | `https://horizon-testnet.stellar.org` |
 | `DEV_USDC_ISSUER` | USDC issuer the dev trustline points at (defaults to Circle's testnet issuer) | `GBBD47...LFLA5` |
@@ -73,6 +86,15 @@ node index.js
 ```
 
 The service runs at `http://localhost:3001`.
+
+The automated pull daemon is opt-in. Before enabling it, apply the backend
+migrations and configure the relayer plus an authenticated merchant-controlled
+signer/HSM endpoint. The signer receives the exact Soroban authorization entry,
+subscriber and merchant addresses, contract, network, and ledger expiry; it
+must enforce its own merchant authorization policy and return
+`signed_auth_entry_xdr`. Pull claims are unique per vault and scheduled billing
+cycle, and an unconfirmed transaction hash is retained for polling rather than
+submitting a replacement. Transient failures retry after 1, 5, and 15 minutes.
 
 ---
 
@@ -94,7 +116,10 @@ The service runs at `http://localhost:3001`.
 | `POST` | `/relay/prepare-pull` | API key | Get the authorization entry for a gas-sponsored pull |
 | `POST` | `/relay/submit-pull` | API key | Submit a merchant-authorized pull through the fee-bump relayer |
 | `GET` | `/relay/budget` | API key | Today's sponsored fee usage and remaining budget |
+| `POST` | `/api/relayer/sponsor` | Public (policy-checked) | Fee-bump a subscriber-signed vault-creation transaction for gasless onboarding. `/relay/sponsor-transaction` is an alias |
 | `POST` | `/subscriptions` | Public | Record a customer subscription after handshake |
+| `POST` | `/api/promo/validate` | Public | Quote a promo code for a plan; refusals carry a `reason` (`invalid`, `expired`, `exhausted`, `not_applicable`). Alias of `/coupons/validate` |
+| `POST` | `/subscriptions/:id/balance-reminder` | API key | Email an at-risk subscriber a top-up link (24h cooldown per subscription) |
 | `POST` | `/api-keys` | API key | Create an API key (secret shown once) |
 | `GET` | `/api-keys` | API key | List the merchant's API keys |
 | `DELETE` | `/api-keys/:id` | API key | Revoke an API key |
@@ -112,6 +137,7 @@ The service runs at `http://localhost:3001`.
 | `GET` | `/webhooks/dead-letters` | Merchant | Webhook deliveries that failed every retry (`merchant_id` query) |
 | `POST` | `/webhooks/dead-letters/:id/replay` | Merchant | Re-send a dead-lettered delivery once (`merchant_id` body) |
 | `GET` | `/metrics` | `METRICS_TOKEN` | Prometheus metrics |
+| `GET` | `/health` | Public | Soroban RPC sync status and `rpc_lag_ledgers`; 503 when the RPC is critically behind |
 | `POST` | `/api/dev/fund` | Dev only | Fund a testnet account via Friendbot and add the USDC trustline; not registered when `NODE_ENV=production` |
 
 ---
@@ -156,6 +182,26 @@ curl -X DELETE http://localhost:3001/api-keys/<key id> -H "Authorization: Bearer
 ```
 
 `POST /api-keys` deliberately does not support `Idempotency-Key`, since replaying the response would require persisting the secret.
+
+### Request signatures
+
+`POST /plans`, `POST /trigger-pull` and `POST /submit-pull` accept a signature over the request so a tampered or replayed request is rejected before it reaches any business logic. Sign with HMAC-SHA256, keyed with the API key you send as the Bearer token:
+
+```
+X-Orbit-Timestamp: <unix seconds>
+X-Orbit-Request-Signature: hex(HMAC_SHA256(api_key, "<timestamp>.<METHOD>.<path>.<body>"))
+```
+
+`<path>` excludes the query string and `<body>` is the exact JSON bytes sent (empty for requests without a body). The signature may be prefixed with `sha256=`.
+
+```js
+const crypto = require('crypto');
+const body = JSON.stringify({ name: 'Pro', usdc_amount: 290000000, interval_seconds: 2592000 });
+const timestamp = Math.floor(Date.now() / 1000);
+const signature = crypto.createHmac('sha256', apiKey).update(`${timestamp}.POST./plans.${body}`).digest('hex');
+```
+
+Timestamps more than 5 minutes from server time, a mismatched signature, or only one of the two headers get `401 { "code": "INVALID_REQUEST_SIGNATURE" }`. Signed requests are always verified; unsigned requests are still accepted unless `REQUIRE_REQUEST_SIGNATURES=true`.
 
 ### Rate limiting
 
@@ -630,6 +676,52 @@ Status: `200 OK`
   }
   ```
 
+### 7. POST /api/relayer/sponsor (gasless onboarding)
+
+Wraps a subscriber-signed transaction in a `FeeBumpTransaction` paid by the Orbit relayer
+(`RELAYER_SECRET_KEY`), so a subscriber holding USDC but no XLM can create their vault.
+The route is public because checkout has no merchant API key. Every request must pass
+`sponsorship.js` before the relayer signs or spends anything.
+
+Request body: `{ "signed_tx_xdr": "<base64 envelope>" }`. `tx_xdr` is also accepted.
+
+**Policy (403 when it fails):**
+
+- The transaction is a plain, signed transaction on the relayer's network. Fee bumps,
+  unsigned transactions and transactions signed for another network are refused (400/401).
+- Its source is not a relayer account, and no operation overrides the source.
+- Every operation is one of:
+  - a vault-creation call on `ORBIT_CONTRACT_ID`: `create_vault*`,
+    `create_vault_with_signature` or `create_vault_delegated`;
+  - `approve(from = source, spender = Orbit)` on an allowed token contract;
+  - a trustline for an allowed asset.
+
+  Payments, other contracts, deploys and other functions are refused.
+- The vault's token is an allowed token contract.
+- The vault's merchant, the recipient of every future pull, is a registered Orbit
+  merchant (`merchants.wallet_address`). All vaults in one transaction share it.
+- No Soroban authorization entry claims a relayer account.
+
+**Fee limits:**
+
+- The caller never sets the fee. The relayer offers its fee estimate, clamped to
+  `RELAYER_MAX_BASE_FEE_STROOPS` per operation.
+- It refuses (422 `fee_cap_exceeded`) any fee bump over `RELAYER_MAX_FEE_STROOPS`.
+- The fee is booked against the merchant's daily budget (`RELAYER_DAILY_FEE_LIMIT_STROOPS`,
+  429 when exhausted) and settled to the fee actually charged.
+- A transaction that fails simulation is never submitted (422 `simulation_failed`).
+- Requests are rate-limited per client IP.
+
+**Responses:**
+
+- `200 { status: "SUCCESS", tx_hash, sponsor_address, fee_charged_stroops, max_fee_stroops }`
+- `202 { status: "PENDING", tx_hash }` if confirmation does not arrive within the poll timeout
+- `422 { status: "FAILED", code: "transaction_failed", tx_hash }` if it fails on-chain
+- `503` when no relayer is configured
+
+> **Behaviour change:** `/relay/sponsor-transaction` (#169) used to fee-bump any
+> transaction it was given, unauthenticated and unthrottled. It now enforces this policy.
+
 ---
 
 ## Idempotency and Concurrency
@@ -994,6 +1086,8 @@ Verify it against the **raw** request body, and reject timestamps more than 5 mi
 
 A delivery fails on a non-2xx response, a network error or a 6-second timeout. Failed deliveries are retried in the background, so dispatching never waits on a slow endpoint. There are up to `WEBHOOK_MAX_ATTEMPTS` attempts (default 5) with jittered exponential backoff: the delay doubles from `WEBHOOK_RETRY_BASE_MS`, capped at `WEBHOOK_RETRY_MAX_MS`, and is randomized between 50% and 100% of that value. The delivery's `status` is `retrying` with `next_retry_at` until it succeeds or attempts run out. It then becomes `dead_lettered` and is archived in `webhook_dead_letters`. Merchants can list those with `GET /webhooks/dead-letters` and re-send one with `POST /webhooks/dead-letters/:id/replay`.
 
+Merchants can manage incident destinations with `GET`, `POST`, and `DELETE /webhook-alert-channels`. Discord channels store a Discord webhook URL; Telegram channels store a chat ID and use the server's `TELEGRAM_BOT_TOKEN`. Failure alerts include the event type, endpoint, latest HTTP status, and a dashboard link to inspect or replay the delivery. Alerts are throttled to one per merchant every 15 minutes. When `REDIS_URL` is configured, both this throttle and relayer source-account locks are shared across API instances.
+
 ## Metrics
 
 `GET /metrics` serves Prometheus text format and requires `Authorization: Bearer $METRICS_TOKEN` (or `X-Metrics-Token`). Missing tokens get 401, wrong tokens 403, and with no `METRICS_TOKEN` configured the endpoint always answers 403. Besides Node.js process metrics and HTTP/RPC latency it exposes:
@@ -1004,6 +1098,18 @@ A delivery fails on a non-2xx response, a network error or a 6-second timeout. F
 | `orbit_pull_total` | counter | `status` = `success`, `failed`, `timeout` | Pull outcomes; `timeout` means still unconfirmed when polling stopped |
 | `orbit_webhook_delivery_total` | counter | `outcome` = `success`, `failed`, `dead_lettered` | Delivery attempts, and transfers to the dead-letter queue |
 | `orbit_db_pool_active` | gauge | | Connections checked out of the backend's Postgres pools |
+| `orbit_rpc_lag_ledgers` | gauge | | Ledgers the Soroban RPC is behind the consensus ledger reported by Horizon |
+
+### Soroban RPC sync monitor
+
+A background poller (every `RPC_LAG_POLL_INTERVAL_MS`, 10s by default) asks the Soroban RPC and Horizon (`HORIZON_URL`) for their latest ledger and records `consensus_ledger - rpc_ledger`. Polls never overlap and each request times out after 5 seconds, so a slow provider cannot back up the event loop. `GET /health` reports the result:
+
+| `status` | Lag | HTTP |
+|---|---|---|
+| `OK` | 3 ledgers or fewer | 200 |
+| `DEGRADED` | more than 3 (~15s); a warning is logged | 200 |
+| `CRITICAL` | more than 10 | 503 |
+| `UNKNOWN` | not measured yet, or a provider failed (see `error`) | 200 |
 
 ## Testnet Dev Funding
 

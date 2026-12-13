@@ -6,6 +6,22 @@ Revenue sharing, designated recovery, elastic metered limits, and merchant-funde
 sponsor reimbursement are documented in
 [`REVENUE_RECOVERY_ELASTICITY_SPONSORSHIP.md`](REVENUE_RECOVERY_ELASTICITY_SPONSORSHIP.md).
 
+## Commitment terms and recurring loyalty discounts (#337, #356)
+
+For an existing fixed vault, the subscriber and merchant jointly authorize
+`configure_cancellation_terms(user, merchant, min_commitment_ledgers,
+early_cancellation_fee)`. If the subscriber cancels before the configured
+ledger duration elapses, Orbit transfers the fee from the subscriber's token
+allowance to the merchant before deleting the vault. Once the commitment ends,
+cancellation has no fee. A failed transfer leaves the vault active.
+
+A merchant can configure `configure_vault_loyalty_schedule(user, merchant,
+tiers)` with increasing `{ cycle_count, discount_bps }` milestones. The
+discount for a pull is based on previously completed successful pulls, so the
+discount unlocked at cycle 3 applies starting with the next pull. The contract
+emits `loyalty_milestone` when a configured threshold is reached and records
+the number of successfully settled cycles in the vault.
+
 ## Soulbound membership (#123)
 
 Creating a fixed-interval vault creates or reactivates a non-transferable
@@ -75,7 +91,7 @@ Orbit and create an indexed `EscrowHold`, beginning at `pull_id = 0`.
 The `escrow_held` event contains the pull ID and amount. A subscriber
 may call `raise_dispute(user, merchant, pull_id)` before the release
 timestamp. The designated arbitrator calls
-`resolve_dispute(arbitrator, pull_id, refund_percentage)`, with
+`resolve_pull_dispute(arbitrator, pull_id, refund_percentage)`, with
 `refund_percentage` between 0 and 100 inclusive, to split funds.
 An undisputed hold becomes claimable by the merchant using
 `claim_escrow_funds(merchant, pull_id)` once the window expires.
@@ -87,6 +103,43 @@ does not pretend to include decentralized arbitrator selection or bonding:
 operators should use a separately governed arbitrator contract if those
 guarantees are required. Preexisting escrow holds retain their original
 arbitrator and deadline if the subscription configuration changes.
+
+## Batch vault renewal (#316)
+
+Subscribers with several active merchants can call
+`batch_renew_vaults(user, merchants, extension_ledgers)` with one signature.
+Each existing vault gets its `expiration_ledger` extended from the later of its
+current deadline and the current ledger, plus `extension_ledgers`; its
+persistent and instance storage TTLs are refreshed in the same transaction.
+Missing vaults are skipped, and a consumed lifetime cap is never revived.
+An expired vault with remaining cap is reactivated. One
+`batch_vaults_renewed` event reports the number of renewed vaults and the
+latest new deadline.
+
+## Co-founder revenue splits (#363)
+
+`set_revenue_splits(merchant, splits)` stores up to `MAX_REVENUE_SPLITS` (10)
+`RevenueSplit { recipient, bps }` entries for a merchant. The basis points must
+sum to exactly 10,000 (`RevenueSplitBpsMismatch`, error 319); an empty list, a
+zero share or a repeated recipient fails with `InvalidRevenueSplit` (320).
+
+While a config exists, `pull_funds` and `batch_pull_funds` pay each recipient
+its share directly in the same invocation instead of paying the merchant.
+Shares round down and the last recipient receives the remainder, so the
+shares always add up to the settled amount. Plain vaults move each share
+straight from the subscriber's allowance; cross-asset vaults settle into the
+contract first and are then distributed. Vaults with dispute-protected escrow
+keep the escrow flow. Each payment emits `revenue_split_paid` and the config's
+TTL is extended on every pull. `clear_revenue_splits` returns to settling 100%
+to the merchant; `get_revenue_splits` returns the current config.
+
+## Batch vault queries (#362)
+
+`get_vaults_batch(user, merchants)` and `get_merchant_vaults_batch(merchant,
+users)` return one `Option<VaultData>` per input address, in input order, with
+`None` for pairs that have no vault. Expired vaults are returned with
+`payment_status == PAYMENT_EXPIRED`. Both are read-only (no auth, writes or
+events) and accept at most `MAX_BATCH_VAULT_QUERY` (50) addresses per call.
 
 ## Verification
 

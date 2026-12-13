@@ -5,6 +5,8 @@ import {
   PaymentTimelineEvent,
 } from "@/components/dashboard/dashboard-types";
 import { fromRawUsdc } from "@/lib/usdc";
+import type { ApiPaymentLink, ApiPaymentLinkPlan } from "@/lib/payment-links";
+import type { ApiOrganizationMember } from "@/lib/team-roles";
 
 export const ORBIT_API_URL =
   process.env.NEXT_PUBLIC_ORBIT_API_URL || "http://localhost:3001";
@@ -27,6 +29,13 @@ export interface ApiSubscriptionItem {
   dunning_status?: string;
   next_dunning_retry_at?: string;
   last_failure?: { code: string; message: string; occurred_at?: string; transaction_hash?: string };
+  metadata?: {
+    customer_email?: string;
+    /** Raw token units, written by the backend pre-billing monitor (#298). */
+    liquidity?: { balance?: string | number; allowance?: string | number; checked_at?: string };
+    last_balance_reminder_at?: string;
+    [key: string]: unknown;
+  };
   plans?: {
     merchant_id?: string;
     name?: string;
@@ -146,7 +155,41 @@ export function mapApiSubscriberToRecord(
     retryCount: item.retry_count,
     nextDunningRetryAt: item.next_dunning_retry_at,
     lastFailure: item.last_failure,
+    nextBillingAt: isValidNextBilling ? nextBilling.toISOString() : undefined,
+    liquidity: mapLiquidity(item.metadata?.liquidity),
+    hasContactEmail: Boolean(item.metadata?.customer_email),
+    lastBalanceReminderAt: item.metadata?.last_balance_reminder_at,
   };
+}
+
+function mapLiquidity(raw: NonNullable<ApiSubscriptionItem["metadata"]>["liquidity"]) {
+  if (!raw || raw.balance === undefined || raw.allowance === undefined) return undefined;
+  return {
+    balance: fromRawUsdc(raw.balance),
+    allowance: fromRawUsdc(raw.allowance),
+    checkedAt: raw.checked_at,
+  };
+}
+
+export interface BalanceReminderResult {
+  sent: boolean;
+  recipient: string;
+  sent_at: string;
+  next_allowed_at: string;
+}
+
+/**
+ * Emails the subscriber a link to top up their wallet or renew their allowance
+ * (#298). The API enforces a per-subscription cooldown.
+ */
+export async function sendBalanceReminder(subscriptionId: string): Promise<BalanceReminderResult> {
+  const url = new URL(`/subscriptions/${subscriptionId}/balance-reminder`, ORBIT_API_URL);
+  const res = await fetch(url.toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify({}),
+  });
+  return handleResponse<BalanceReminderResult>(res, "Failed to send balance reminder");
 }
 
 /**
@@ -157,7 +200,7 @@ export async function fetchSubscriptionTimeline(
 ): Promise<{ timeline: PaymentTimelineEvent[]; subscription: ApiSubscriptionItem }> {
   const url = new URL(`/subscriptions/${subscriptionId}/timeline`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   return handleResponse(res, "Failed to fetch subscription timeline");
 }
@@ -172,7 +215,7 @@ export async function cancelSubscription(
   const url = new URL(`/subscriptions/${subscriptionId}/cancel`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify({ reason }),
   });
   return handleResponse(res, "Failed to cancel subscription");
@@ -189,7 +232,7 @@ export async function refundSubscription(
   const url = new URL(`/subscriptions/${subscriptionId}/refund`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify({ amount, reason, prorated: amount === undefined }),
   });
   return handleResponse(res, "Failed to process refund");
@@ -218,7 +261,7 @@ export async function fetchWebhooks(
   const url = new URL("/webhooks", ORBIT_API_URL);
   url.searchParams.set("merchant_id", merchantId);
   const res = await fetch(url.toString(), {
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   const data = await handleResponse<{ webhooks: WebhookEndpoint[] }>(res, "Failed to fetch webhooks");
   return data.webhooks || [];
@@ -233,7 +276,7 @@ export async function createWebhook(data: {
   const url = new URL("/webhooks", ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify(data),
   });
   const result = await handleResponse<{ webhook: WebhookEndpoint }>(res, "Failed to create webhook");
@@ -252,7 +295,7 @@ export async function updateWebhook(
   const url = new URL(`/webhooks/${id}`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify(data),
   });
   const result = await handleResponse<{ webhook: WebhookEndpoint }>(res, "Failed to update webhook");
@@ -263,7 +306,7 @@ export async function deleteWebhook(id: string): Promise<void> {
   const url = new URL(`/webhooks/${id}`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "DELETE",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   await handleResponse(res, "Failed to delete webhook");
 }
@@ -279,7 +322,7 @@ export async function fetchWebhookDeliveries(
   url.searchParams.set("limit", String(limit));
 
   const res = await fetch(url.toString(), {
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   return handleResponse(res, "Failed to fetch webhook deliveries");
 }
@@ -290,7 +333,7 @@ export async function resendWebhookDelivery(
   const url = new URL(`/webhooks/deliveries/${deliveryId}/resend`, ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
   });
   return handleResponse(res, "Failed to resend webhook delivery");
 }
@@ -303,7 +346,7 @@ export async function sendTestWebhook(data: {
   const url = new URL("/webhooks/test", ORBIT_API_URL);
   const res = await fetch(url.toString(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: merchantRequestHeaders(),
     body: JSON.stringify(data),
   });
   return handleResponse(res, "Failed to trigger test webhook");
@@ -328,7 +371,18 @@ export async function updateMerchantContract(
  * Fetches merchant profile including custom contract configuration
  */
 export async function fetchMerchantProfile(): Promise<{
-  merchant: { id: string; name: string; wallet_address: string; contract_id?: string };
+  merchant: {
+    id: string;
+    name: string;
+    wallet_address: string;
+    contract_id?: string;
+    tagline?: string | null;
+    support_email?: string | null;
+    website_url?: string | null;
+    logo_url?: string | null;
+    banner_url?: string | null;
+    accent_color?: string | null;
+  };
 }> {
   const url = new URL("/merchant/profile", ORBIT_API_URL);
   const res = await fetch(url.toString(), {
@@ -338,3 +392,178 @@ export async function fetchMerchantProfile(): Promise<{
   return handleResponse(res, "Failed to fetch merchant profile");
 }
 
+/**
+ * Saves brand identity, logo, banner and accent color (#350). Empty strings
+ * clear a field. The server returns field-level errors in `fields` on 400.
+ */
+export async function updateMerchantBrandProfile(patch: Record<string, unknown>): Promise<{
+  merchant: { id: string; name: string };
+}> {
+  const url = new URL("/merchant/profile", ORBIT_API_URL);
+  const res = await fetch(url.toString(), {
+    method: "PATCH",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(patch),
+  });
+  return handleResponse(res, "Failed to save brand profile");
+}
+
+
+// ---------------------------------------------------------------------------
+// Organizations and team members (apps/backend/organizations.js)
+// ---------------------------------------------------------------------------
+
+export interface ApiOrganization {
+  id: string;
+  merchant_id: string;
+  name: string;
+  slug: string;
+  created_at: string;
+}
+
+export type { ApiOrganizationMember } from "@/lib/team-roles";
+/** Error carrying the HTTP status, so callers can tell a 403 from an outage. */
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
+async function organizationRequest<T>(
+  path: string,
+  init: RequestInit,
+  fallbackError: string
+): Promise<T> {
+  const res = await fetch(new URL(path, ORBIT_API_URL).toString(), {
+    ...init,
+    headers: merchantRequestHeaders(),
+  });
+  if (!res.ok) {
+    let message = `${fallbackError} (${res.status} ${res.statusText})`;
+    try {
+      const body = await res.json();
+      if (body && typeof body.error === "string") message = body.error;
+    } catch {
+      // keep the fallback message
+    }
+    throw new ApiRequestError(message, res.status);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+export async function fetchOrganizations(signal?: AbortSignal): Promise<ApiOrganization[]> {
+  const data = await organizationRequest<{ organizations?: ApiOrganization[] }>(
+    "/organizations",
+    { method: "GET", signal },
+    "Failed to load organizations"
+  );
+  return data.organizations || [];
+}
+
+export async function createOrganization(input: { name: string; slug: string }): Promise<ApiOrganization> {
+  const data = await organizationRequest<{ organization: ApiOrganization }>(
+    "/organizations",
+    { method: "POST", body: JSON.stringify(input) },
+    "Failed to create organization"
+  );
+  return data.organization;
+}
+
+export async function fetchOrganizationMembers(
+  organizationId: string,
+  signal?: AbortSignal
+): Promise<ApiOrganizationMember[]> {
+  const data = await organizationRequest<{ members?: ApiOrganizationMember[] }>(
+    `/organizations/${encodeURIComponent(organizationId)}/members`,
+    { method: "GET", signal },
+    "Failed to load team members"
+  );
+  return data.members || [];
+}
+
+export async function addOrganizationMember(
+  organizationId: string,
+  input: { wallet_address: string; role: string }
+): Promise<ApiOrganizationMember> {
+  const data = await organizationRequest<{ member: ApiOrganizationMember }>(
+    `/organizations/${encodeURIComponent(organizationId)}/members`,
+    { method: "POST", body: JSON.stringify(input) },
+    "Failed to invite member"
+  );
+  return data.member;
+}
+
+export async function updateOrganizationMemberRole(
+  organizationId: string,
+  walletAddress: string,
+  role: string
+): Promise<ApiOrganizationMember> {
+  const data = await organizationRequest<{ member: ApiOrganizationMember }>(
+    `/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(walletAddress)}`,
+    { method: "PATCH", body: JSON.stringify({ role }) },
+    "Failed to change role"
+  );
+  return data.member;
+}
+
+export async function removeOrganizationMember(organizationId: string, walletAddress: string): Promise<void> {
+  await organizationRequest<void>(
+    `/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(walletAddress)}`,
+    { method: "DELETE" },
+    "Failed to remove member"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Payment links (apps/backend/payment-links.js)
+// ---------------------------------------------------------------------------
+
+export type { ApiPaymentLink, ApiPaymentLinkPlan } from "@/lib/payment-links";
+
+export interface CreatePaymentLinkInput {
+  plan_id: string;
+  title: string;
+  headline: string | null;
+  logo_url: string | null;
+  terms_url: string | null;
+  cta_text: string;
+  accent_color: string;
+  redirect_url: string | null;
+  collect_email: boolean;
+  collect_discord: boolean;
+}
+
+export async function fetchPaymentLinks(signal?: AbortSignal): Promise<ApiPaymentLink[]> {
+  const res = await fetch(new URL("/payment-links", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ links?: ApiPaymentLink[] }>(res, "Failed to load payment links");
+  return data.links || [];
+}
+
+export async function fetchPaymentLinkPlans(signal?: AbortSignal): Promise<ApiPaymentLinkPlan[]> {
+  const res = await fetch(new URL("/payment-links/plans", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ plans?: ApiPaymentLinkPlan[] }>(
+    res,
+    "Unable to load merchant plans. Connect a valid merchant API key."
+  );
+  return data.plans || [];
+}
+
+export async function createPaymentLink(input: CreatePaymentLinkInput): Promise<ApiPaymentLink> {
+  const res = await fetch(new URL("/payment-links", ORBIT_API_URL).toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(input),
+  });
+  const data = await handleResponse<{ link: ApiPaymentLink }>(res, "Unable to save payment link");
+  return data.link;
+}

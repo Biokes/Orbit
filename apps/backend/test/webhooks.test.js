@@ -18,11 +18,14 @@ import {
   WEBHOOK_MAX_ATTEMPTS,
 } from '../webhooks.js';
 import { createFakeSupabase } from './fakeSupabase.js';
+import { makeApiKey, withApiKeyRow } from './helpers.js';
 
 describe('Webhook System', () => {
   const validMerchantId = '7f8b9a10-b2c3-4d5e-a6f7-112233445566';
   const secret = 'whsec_test_secret_1234567890';
   const otherMerchant = '00000000-0000-4000-8000-000000000000';
+  const merchantKey = makeApiKey({ merchantId: validMerchantId, walletAddress: 'GAMERCHANT' });
+  const otherKey = makeApiKey({ merchantId: otherMerchant, walletAddress: 'GAOTHER', id: 'bbbbbbbb-0000-4000-8000-00000000000b' });
 
   describe('Signing & Validation', () => {
     it('generates a secret prefixed with whsec_', () => {
@@ -116,7 +119,7 @@ describe('Webhook System', () => {
         expect.objectContaining({
           headers: expect.objectContaining({
             'Content-Type': 'application/json',
-            'X-Orbit-Signature': expect.stringMatching(/^t=\d+,v1=[a-f0-9]{64}$/),
+            'X-Orbit-Signature': expect.stringMatching(/^t=\d+,n=[0-9a-f-]{36},v1=[a-f0-9]{64}$/),
           }),
         })
       );
@@ -216,7 +219,7 @@ describe('Webhook System', () => {
       expect(callUrl).toBe(mockWebhook.url);
       expect(callOptions.headers['X-Orbit-Replay']).toBe('true');
       expect(callOptions.headers['X-Orbit-Event']).toBe('payment.settled');
-      expect(callOptions.headers['X-Orbit-Signature']).toMatch(/^t=\d+,v1=[a-f0-9]{64}$/);
+      expect(callOptions.headers['X-Orbit-Signature']).toMatch(/^t=\d+,n=[0-9a-f-]{36},v1=[a-f0-9]{64}$/);
 
       // Verify HMAC signature validity
       const payloadString = callOptions.body;
@@ -308,8 +311,11 @@ describe('Webhook System', () => {
         lte: vi.fn().mockReturnThis(),
         order: vi.fn(),
         single: vi.fn(),
+        maybeSingle: vi.fn(),
       };
 
+      // Ownership check before the backfill runs
+      mockSupabase.maybeSingle.mockResolvedValue({ data: testWebhook, error: null });
       mockSupabase.single.mockImplementation(() => {
         const lastFromCall = mockSupabase.from.mock.calls[mockSupabase.from.mock.calls.length - 1]?.[0];
         if (lastFromCall === 'webhooks') {
@@ -323,7 +329,7 @@ describe('Webhook System', () => {
         error: null,
       });
 
-      app.locals.supabase = mockSupabase;
+      app.locals.supabase = withApiKeyRow(mockSupabase, merchantKey.row);
       app.locals.fetchImpl = vi.fn().mockResolvedValue({
         status: 200,
         ok: true,
@@ -332,6 +338,7 @@ describe('Webhook System', () => {
 
       const res = await request(app)
         .post(`/webhooks/${testWebhook.id}/backfill`)
+        .set('Authorization', merchantKey.header)
         .send({
           event_types: ['payment.settled'],
           start_date: '2026-10-01',
@@ -341,6 +348,7 @@ describe('Webhook System', () => {
       expect(res.status).toBe(200);
       expect(res.body.message).toContain('backfill completed');
       expect(res.body.replayed_count).toBe(1);
+      expect(mockSupabase.eq).toHaveBeenCalledWith('merchant_id', validMerchantId);
     }, 15000);
   });
 
@@ -349,13 +357,14 @@ describe('Webhook System', () => {
     const at = 1_800_000_000;
     const now = () => at * 1000;
 
-    it('signs "<t>.<body>" and sends it as t=<timestamp>,v1=<hash>', () => {
-      const { header, timestamp, v1 } = signWebhookPayload(secret, body, at);
+    it('signs "<t>.<nonce>.<body>" and carries the nonce in the signature header', () => {
+      const nonce = '11111111-2222-4333-8444-555555555555';
+      const { header, timestamp, v1 } = signWebhookPayload(secret, body, at, nonce);
       expect(timestamp).toBe(at);
-      expect(header).toBe(`t=${at},v1=${v1}`);
-      const expected = createHmac('sha256', secret).update(`${at}.${body}`).digest('hex');
+      expect(header).toBe(`t=${at},n=${nonce},v1=${v1}`);
+      const expected = createHmac('sha256', secret).update(`${at}.${nonce}.${body}`).digest('hex');
       expect(v1).toBe(expected);
-      expect(parseSignatureHeader(header)).toEqual({ timestamp: at, signatures: [expected] });
+      expect(parseSignatureHeader(header)).toEqual({ timestamp: at, nonce, signatures: [expected] });
     });
 
     it('verifies a fresh signature and rejects tampering, wrong secrets and malformed headers', () => {
@@ -540,25 +549,29 @@ describe('Webhook System', () => {
     it('lists a merchant\'s dead letters', async () => {
       const range = vi.fn().mockResolvedValue({ data: [deadLetter], count: 1, error: null });
       const query = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(), range };
-      app.locals.supabase = { from: vi.fn(() => query) };
+      const supabaseMock = { from: vi.fn(() => query) };
+      app.locals.supabase = withApiKeyRow(supabaseMock, merchantKey.row);
 
-      expect((await request(app).get('/webhooks/dead-letters')).status).toBe(400);
-      const res = await request(app).get('/webhooks/dead-letters').query({ merchant_id: validMerchantId });
+      expect((await request(app).get('/webhooks/dead-letters')).status).toBe(401);
+      const res = await request(app).get('/webhooks/dead-letters').set('Authorization', merchantKey.header);
 
       expect(res.status).toBe(200);
       expect(res.body).toMatchObject({ total: 1, dead_letters: [{ id: deadLetter.id, attempt_count: 5 }] });
-      expect(app.locals.supabase.from).toHaveBeenCalledWith('webhook_dead_letters');
+      expect(supabaseMock.from).toHaveBeenCalledWith('webhook_dead_letters');
       expect(query.eq).toHaveBeenCalledWith('merchant_id', validMerchantId);
     });
 
     it('replays a dead letter for its merchant and 404s for anyone else', async () => {
-      app.locals.supabase = createFakeSupabase({ webhook_dead_letters: [{ ...deadLetter }] });
+      app.locals.supabase = createFakeSupabase({
+        webhook_dead_letters: [{ ...deadLetter }],
+        api_keys: [merchantKey.row, otherKey.row],
+      });
       app.locals.fetchImpl = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => 'ok' });
       try {
-        const denied = await request(app).post(`/webhooks/dead-letters/${deadLetter.id}/replay`).send({ merchant_id: otherMerchant });
+        const denied = await request(app).post(`/webhooks/dead-letters/${deadLetter.id}/replay`).set('Authorization', otherKey.header);
         expect(denied.status).toBe(404);
 
-        const res = await request(app).post(`/webhooks/dead-letters/${deadLetter.id}/replay`).send({ merchant_id: validMerchantId });
+        const res = await request(app).post(`/webhooks/dead-letters/${deadLetter.id}/replay`).set('Authorization', merchantKey.header);
         expect(res.status).toBe(200);
         expect(res.body.dead_letter).toMatchObject({ replay_status: 'success', last_response_status: 200 });
         expect(app.locals.fetchImpl).toHaveBeenCalledTimes(1);

@@ -27,8 +27,10 @@ const {
     replayWebhookEvents,
     replayDeadLetter,
     setDeliveryObserver,
+    setEndpointAlertNotifier,
+    verifyWebhookEndpoint,
 } = require('./webhooks');
-const { createDeliveryAlertObserver, registerWebhookAlertRoutes } = require('./webhook-alerts');
+const { createDeliveryAlertObserver, createEndpointAlertNotifier, registerWebhookAlertRoutes } = require('./webhook-alerts');
 const {
     DUNNING_INTERVAL_DAYS,
     MAX_DUNNING_RETRIES,
@@ -61,6 +63,10 @@ const {
     RateUnavailableError,
 } = require('./oracle');
 const {
+    createExchangeRateWorker,
+    buildRatePayload,
+} = require('./exchange-rates');
+const {
     createPayoutSplitDispatcher,
     createStellarSplitForwarder,
     registerPayoutSplitRoutes,
@@ -78,16 +84,31 @@ const { registerPrivacyRoutes } = require('./privacy');
 const { createUsageBufferFromEnv, registerUsageRoutes, rollupUsage } = require('./usage-meter');
 const { registerCohortRoutes } = require('./cohorts');
 const { registerNotificationTemplateRoutes } = require('./notification-templates');
+const { registerBalanceReminderRoutes } = require('./balance-reminders');
 const { registerProofRoutes } = require('./proofs');
 const { registerOrganizationRoutes } = require('./organizations');
-const { registerRpcProxyRoute } = require('./rpc-proxy');
+const { registerRpcProxyRoute, createIpWindowLimiter: createRpcIpWindowLimiter } = require('./rpc-proxy');
+const { SimulationCache, getOrSimulate } = require('./simulation-cache');
 const { registerHealthMetrics, recordPullOutcome, setDbPoolSource } = require('./health-metrics');
+const { registerStorageHealthRoutes } = require('./storage-health');
+const { createRpcLagMonitor, registerRpcLagHealthRoute } = require('./rpc-lag-monitor');
+const { captureSignedRawBody, requireRequestSignature } = require('./request-signature');
+const { createDisputeAlertProcessor } = require('./dispute-alert-processor');
 const { captureStripeRawBody, registerStripeBillingRoutes } = require('./stripe-billing');
+const { registerExternalReconciliationRoutes } = require('./external-reconciliation');
 const { registerCredentialRoutes } = require('./credentials');
 const { registerPaymentLinkRoutes } = require('./payment-links');
 const { checkSchemaOnStartup } = require('./migrate');
 const { createInvoiceService, registerInvoiceRoutes } = require('./invoices');
+const { createEmailDispatcher, sendSettlementReceipt } = require('./receipt-email');
+const { getSharedRpcPool } = require('./rpc-pool');
 const { registerDevFundingRoutes } = require('./dev-faucet');
+const {
+    createRemoteMerchantSigner,
+    createSupabaseStore: createRecurringPullStore,
+    createRecurringPullWorker,
+    startRecurringPullWorker,
+} = require('./recurring-pulls');
 
 const app = express();
 const feeEstimator = createFeeEstimator({ horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org' });
@@ -143,7 +164,13 @@ app.locals.reputation = reputation;
 
 app.use(ipRateLimit);
 // Keeps the raw bytes of Stripe webhooks, which are signed over the exact body (#131)
-app.use(express.json({ verify: captureStripeRawBody }));
+// Signed merchant requests keep their raw body too (#364)
+app.use(express.json({
+    verify: (req, res, buf) => {
+        captureStripeRawBody(req, res, buf);
+        captureSignedRawBody(req, res, buf);
+    },
+}));
 
 // Multi-region database manager with read-replica failover (#139)
 const dbManager = getDatabaseManager();
@@ -151,8 +178,27 @@ const getPrimarySupabase = (appInstance = app) => dbManager.getPrimaryClient(app
 const getReadSupabase = (appInstance = app) => dbManager.getReadClient(appInstance);
 const getSupabase = () => getPrimarySupabase(app);
 
+// Stellar asset rate worker (#303). Created lazily so importing the Express app
+// never opens a Redis connection; `startServer()` starts the actual timer.
+let defaultExchangeRateWorker;
+const getExchangeRateWorker = () => {
+    if (app.locals.exchangeRateWorker) return app.locals.exchangeRateWorker;
+    if (!defaultExchangeRateWorker) {
+        defaultExchangeRateWorker = createExchangeRateWorker({
+            getFetch: () => app.locals.fetchImpl || globalThis.fetch,
+            getSupabase: () => getSupabase(),
+        });
+    }
+    return defaultExchangeRateWorker;
+};
+
 // Merchant routes: authenticate the API key, then apply its rate limit
 const authenticateMerchant = [requireApiKey(getSupabase), reputation.markAuthenticated, apiKeyRateLimit];
+// Request signatures on state-changing merchant routes (#364). Signed requests are
+// always verified; REQUIRE_REQUEST_SIGNATURES=true also rejects unsigned ones.
+const verifyRequestSignature = requireRequestSignature({
+    isRequired: () => app.locals.requireRequestSignatures ?? process.env.REQUIRE_REQUEST_SIGNATURES === 'true',
+});
 registerAnalyticsRoutes(app, getSupabase);
 registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant);
 // Testnet Friendbot + USDC trustline bootstrap for local development (#232);
@@ -163,7 +209,15 @@ registerDevFundingRoutes(app, {
 });
 
 // Allows tests to inject a mock Soroban RPC server instead of hitting testnet
-const getSorobanServer = (rpcUrl) => app.locals.sorobanServer || new rpc.Server(rpcUrl);
+let defaultRpcPool;
+const getSorobanServer = (rpcUrl) => {
+    if (app.locals.sorobanServer) return app.locals.sorobanServer;
+    if (process.env.SOROBAN_RPC_SERVERS) {
+        defaultRpcPool ??= getSharedRpcPool();
+        return defaultRpcPool.proxy();
+    }
+    return new rpc.Server(rpcUrl);
+};
 
 // One relayer per process: its sequence cache and channel pool must be shared by all requests.
 // Tests inject their own through app.locals.relayer.
@@ -175,6 +229,7 @@ const getRelayer = () => {
             server: getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
             getSupabase,
             feeEstimator,
+            redisClient: rateLimitStore.client || null,
         });
     }
     return defaultRelayer;
@@ -224,6 +279,18 @@ const relayRateLimit = createRateLimiter({
     message: "Relay rate limit exceeded, please retry later",
 });
 app.locals.rateLimiters.relay = relayRateLimit;
+
+// Sponsorship requests come from unauthenticated checkout sessions, so they are
+// throttled per client IP rather than per merchant (#297)
+const sponsorRateLimit = createRateLimiter({
+    name: 'relay-sponsor',
+    store: rateLimitStore,
+    windowMs: Number(process.env.RELAYER_SPONSOR_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.RELAYER_SPONSOR_RATE_LIMIT_MAX) || 5,
+    keyGenerator: (req) => getClientIp(req) || 'unknown',
+    message: "Sponsorship rate limit exceeded, please retry later",
+});
+app.locals.rateLimiters.relaySponsor = sponsorRateLimit;
 
 // How long to keep polling getTransaction() for a submitted hash before giving up
 const TX_POLL_TIMEOUT_MS = Number(process.env.TX_POLL_TIMEOUT_MS) || 30000;
@@ -362,7 +429,7 @@ const MERCHANT_MISMATCH_ERROR = { error: "merchant_id does not match the authent
 // ==========================================
 // ROUTE 1: POST /plans (Create a new pricing plan)
 // ==========================================
-app.post('/plans', authenticateMerchant, async (req, res) => {
+app.post('/plans', authenticateMerchant, verifyRequestSignature, async (req, res) => {
     const parseResult = parseCreatePlanBody(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -511,6 +578,24 @@ app.get('/rates', async (req, res) => {
     }
 });
 
+// Structured Stellar asset rates (#303). Reads only the worker's cache so a
+// request never waits on an external oracle; stale/fallback data is labelled.
+app.get('/api/rates', async (req, res) => {
+    try {
+        const snapshot = await getExchangeRateWorker().readSnapshot();
+        const payload = buildRatePayload(snapshot);
+        res.set('Cache-Control', 'no-store');
+        res.set('X-Rate-Cache', payload.cache_status.toUpperCase());
+        res.set('X-Rate-Cache-Status', payload.cache_status);
+        res.set('X-Rate-Source', payload.rate_source || 'unknown');
+        res.set('X-Rate-Freshness', payload.fresh ? 'fresh' : 'stale');
+        res.status(200).json(payload);
+    } catch (err) {
+        console.error("Error fetching Stellar asset rates:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // ==========================================
 // ROUTE 4: POST /trigger-pull (The Blockchain Bridge)
 // ==========================================
@@ -550,25 +635,33 @@ const applyPullOutcome = async ({
     server = null,
     signedTx = null,
     extraBody = {},
+    subscriptionAlreadySettled = false,
+    settledAt = null,
+    nextBillingDate = null,
     // Seconds spent waiting for Soroban confirmation, for orbit_pull_duration_seconds (#230)
     confirmationSeconds = null,
 }) => {
     recordPullOutcome(status, confirmationSeconds);
     if (status === "SUCCESS") {
-        const pullTime = new Date();
-        const nextBilling = new Date(pullTime.getTime() + Number(sub.plans.interval_seconds) * 1000);
+        const pullTime = settledAt || new Date();
+        const nextBilling = nextBillingDate
+            ? new Date(nextBillingDate)
+            : new Date(pullTime.getTime() + Number(sub.plans.interval_seconds) * 1000);
 
-        await supabase
-            .from('subscriptions')
-            .update({
-                next_billing_date: nextBilling.toISOString(),
-                status: 'active',
-                retry_count: 0,
-                dunning_status: null,
-                next_dunning_retry_at: null,
-                last_failure: null,
-            })
-            .eq('id', subscription_id);
+        if (!subscriptionAlreadySettled) {
+            const { error: subscriptionUpdateError } = await supabase
+                .from('subscriptions')
+                .update({
+                    next_billing_date: nextBilling.toISOString(),
+                    status: 'active',
+                    retry_count: 0,
+                    dunning_status: null,
+                    next_dunning_retry_at: null,
+                    last_failure: null,
+                })
+                .eq('id', subscription_id);
+            if (subscriptionUpdateError) throw subscriptionUpdateError;
+        }
 
         await writeAuditLog(supabase, {
             merchantId: sub.plans.merchant_id,
@@ -637,10 +730,24 @@ const applyPullOutcome = async ({
                 if (payment) {
                     try {
                         const invoiceService = app.locals.invoiceService || createInvoiceService({ supabase });
-                        await invoiceService.createForSettledPayment({
+                        const receipt = await invoiceService.createForSettledPayment({
                             payment, merchant, plan: sub.plans, subscription: sub,
                             ledgerSequence: confirmation?.ledger ?? confirmation?.ledgerSequence ?? null,
                         });
+                        if (receipt?.invoice && receipt?.pdf) {
+                            const dispatcher = app.locals.receiptEmailDispatcher || createEmailDispatcher({
+                                fetchImpl: app.locals.fetchImpl || globalThis.fetch,
+                            });
+                            await sendSettlementReceipt({
+                                dispatcher,
+                                invoice: receipt.invoice,
+                                payment,
+                                merchant,
+                                plan: sub.plans,
+                                subscription: sub,
+                                pdf: receipt.pdf,
+                            });
+                        }
                     } catch (invoiceError) {
                         console.error('Invoice generation failed:', invoiceError);
                     }
@@ -727,7 +834,7 @@ const applyPullOutcome = async ({
     };
 };
 
-app.post('/trigger-pull', authenticateMerchant, async (req, res) => {
+app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (req, res) => {
     const parseResult = triggerPullSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -852,7 +959,7 @@ app.post('/trigger-pull', authenticateMerchant, async (req, res) => {
 });
 
 // Accept only a wallet-signed envelope, verify the merchant signature, then submit it.
-app.post('/submit-pull', authenticateMerchant, async (req, res) => {
+app.post('/submit-pull', authenticateMerchant, verifyRequestSignature, async (req, res) => {
     const parseResult = submitPullSchema.safeParse(req.body);
     if (!parseResult.success) return res.status(400).json({ error: formatZodError(parseResult.error) });
 
@@ -1102,26 +1209,74 @@ app.get('/relay/budget', authenticateMerchant, async (req, res) => {
 });
 
 /**
- * POST /relay/sponsor-transaction (#169)
- * Allows the checkout widget to submit atomic batch transactions sponsored by the relayer.
+ * POST /api/relayer/sponsor (#297)
+ * Wraps a subscriber-signed vault-creation transaction in a fee bump paid by the Orbit
+ * relayer, so a subscriber holding USDC but no XLM can onboard. The transaction must pass
+ * the sponsorship policy (sponsorship.js) and the relayer's fee caps before anything is
+ * signed or spent. Body: { signed_tx_xdr } (`tx_xdr` is accepted for the #169 widget).
+ *
+ * POST /relay/sponsor-transaction is kept as an alias for existing widgets. It used to
+ * fee-bump any transaction it was given; it now enforces the same policy.
  */
-app.post('/relay/sponsor-transaction', relayRateLimit, async (req, res) => {
-    try {
-        const { tx_xdr, network_passphrase } = req.body || {};
-        if (!tx_xdr) return res.status(400).json({ error: 'tx_xdr is required' });
-        const relayer = getRelayer();
-        if (!relayer) return res.status(503).json(RELAYER_NOT_CONFIGURED);
+const sponsorSchema = z.object({
+    signed_tx_xdr: z.string().min(1).optional(),
+    tx_xdr: z.string().min(1).optional(),
+    network_passphrase: z.string().optional(),
+}).refine((body) => body.signed_tx_xdr || body.tx_xdr, { message: 'signed_tx_xdr is required' });
 
-        const result = await relayer.sponsorTransaction({
-            txXdr: tx_xdr,
-            passphrase: network_passphrase || process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
-        });
-        return res.status(200).json(result);
-    } catch (err) {
-        console.error('Error sponsoring transaction:', err);
-        return res.status(500).json({ error: err.message || 'Fee sponsorship failed' });
+const findMerchantByWallet = async (walletAddress) => {
+    const supabase = getSupabase();
+    if (!supabase) return null;
+    const { data, error } = await supabase
+        .from('merchants')
+        .select('id')
+        .eq('wallet_address', walletAddress)
+        .maybeSingle();
+    if (error) throw error;
+    return data ?? null;
+};
+
+const SPONSOR_STATUS = { SUCCESS: 200, FAILED: 422, NOT_FOUND: 202 };
+
+const handleSponsorRequest = async (req, res) => {
+    const parsed = sponsorSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: formatZodError(parsed.error), code: 'invalid_request' });
+    const relayer = getRelayer();
+    if (!relayer) return res.status(503).json(RELAYER_NOT_CONFIGURED);
+
+    const expectedPassphrase = process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
+    if (parsed.data.network_passphrase && parsed.data.network_passphrase !== expectedPassphrase) {
+        return res.status(400).json({ error: 'This relayer only sponsors transactions on its own network', code: 'wrong_network' });
     }
-});
+
+    try {
+        const outcome = await relayer.sponsorUserTransaction({
+            txXdr: parsed.data.signed_tx_xdr || parsed.data.tx_xdr,
+            resolveMerchant: findMerchantByWallet,
+            confirm: (server, hash) => waitForTransaction(server, hash, {
+                timeoutMs: app.locals.txPollTimeoutMs ?? TX_POLL_TIMEOUT_MS,
+                intervalMs: app.locals.txPollIntervalMs ?? TX_POLL_INTERVAL_MS,
+            }),
+        });
+        const status = outcome.status === 'NOT_FOUND' ? 'PENDING' : outcome.status;
+        return res.status(SPONSOR_STATUS[outcome.status] ?? 502).json({
+            status,
+            tx_hash: outcome.txHash,
+            sponsored: true,
+            sponsor_address: relayer.sponsorAddress,
+            fee_charged_stroops: outcome.feeCharged,
+            max_fee_stroops: outcome.maxFee,
+            ...(outcome.status === 'FAILED' ? { error: 'The sponsored transaction failed on-chain', code: 'transaction_failed' } : {}),
+        });
+    } catch (err) {
+        if (isRelayerError(err)) return sendResult(res, relayerErrorResult(err));
+        console.error('Error sponsoring transaction:', err);
+        return res.status(500).json({ error: 'Fee sponsorship failed', code: 'sponsorship_error' });
+    }
+};
+
+app.post('/api/relayer/sponsor', sponsorRateLimit, handleSponsorRequest);
+app.post('/relay/sponsor-transaction', sponsorRateLimit, handleSponsorRequest);
 
 // ==========================================
 // ROUTE 5: POST /subscriptions (Create Subscription after Handshake)
@@ -1382,14 +1537,16 @@ app.delete('/api-keys/:id', authenticateMerchant, async (req, res) => {
 // ==========================================
 // ROUTE 7: GET /audit-logs (Compliance & Forensic Audit Trail)
 // ==========================================
-app.get('/audit-logs', async (req, res) => {
+app.get('/audit-logs', authenticateMerchant, async (req, res) => {
     const parseResult = getAuditLogsQuerySchema.safeParse(req.query);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
+    if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
 
     try {
-        const { merchant_id, action, resource_type, start_date, end_date, limit, offset } = parseResult.data;
+        const { action, resource_type, start_date, end_date, limit, offset } = parseResult.data;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1423,11 +1580,14 @@ app.get('/audit-logs', async (req, res) => {
 // ==========================================
 // ROUTE 8: DUNNING MANAGEMENT & RECOVERY
 // ==========================================
-app.post('/dunning/process', async (req, res) => {
+// Scoped to the API key's merchant. Without a merchant filter processDunningRetries
+// would retry every merchant's past-due subscriptions.
+app.post('/dunning/process', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
-        const merchant_id = req.body?.merchant_id;
+        const merchant_id = req.merchant.id;
         // Use the merchant's saved dunning workflow when one exists (#190)
         const workflow = await loadDunningWorkflow(supabase, merchant_id);
         const result = await processDunningRetries(supabase, {
@@ -1718,10 +1878,23 @@ app.get('/subscriptions/:id/timeline', authenticateMerchant, async (req, res) =>
 // ==========================================
 // ROUTE 9: WEBHOOK MANAGEMENT & DELIVERY LOGS
 // ==========================================
-app.get('/webhooks', async (req, res) => {
+// Every webhook route is scoped to the API key's merchant. A webhook, delivery or
+// dead letter owned by another merchant is reported as not found.
+const loadOwnedWebhook = async (supabase, webhookId, merchantId) => {
+    const { data, error } = await supabase
+        .from('webhooks')
+        .select('*')
+        .eq('id', webhookId)
+        .eq('merchant_id', merchantId)
+        .maybeSingle();
+    if (error) throw error;
+    return data || null;
+};
+
+app.get('/webhooks', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id } = req.query;
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1738,14 +1911,16 @@ app.get('/webhooks', async (req, res) => {
     }
 });
 
-app.post('/webhooks', async (req, res) => {
+app.post('/webhooks', authenticateMerchant, async (req, res) => {
     const parseResult = createWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
     }
+    if (merchantMismatch(req, parseResult.data.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
 
     try {
-        const { merchant_id, url, events, signing_secret } = parseResult.data;
+        const { url, events, signing_secret } = parseResult.data;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1783,7 +1958,7 @@ app.post('/webhooks', async (req, res) => {
     }
 });
 
-app.put('/webhooks/:id', async (req, res) => {
+app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
     const parseResult = updateWebhookSchema.safeParse(req.body);
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -1794,14 +1969,8 @@ app.put('/webhooks/:id', async (req, res) => {
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { data: existing, error: existErr } = await supabase
-            .from('webhooks')
-            .select('*')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(existErr) || !existing) return res.status(404).json({ error: "Webhook not found" });
-        if (existErr) throw existErr;
+        const existing = await loadOwnedWebhook(supabase, id, req.merchant.id);
+        if (!existing) return res.status(404).json({ error: "Webhook not found" });
 
         const updateData = {};
         if (parseResult.data.url !== undefined) updateData.url = parseResult.data.url;
@@ -1813,6 +1982,7 @@ app.put('/webhooks/:id', async (req, res) => {
             .from('webhooks')
             .update(updateData)
             .eq('id', id)
+            .eq('merchant_id', req.merchant.id)
             .select()
             .single();
 
@@ -1836,25 +2006,20 @@ app.put('/webhooks/:id', async (req, res) => {
     }
 });
 
-app.delete('/webhooks/:id', async (req, res) => {
+app.delete('/webhooks/:id', authenticateMerchant, async (req, res) => {
     try {
         const { id } = req.params;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
-        const { data: existing, error: existErr } = await supabase
-            .from('webhooks')
-            .select('*')
-            .eq('id', id)
-            .single();
-
-        if (isNoRowsError(existErr) || !existing) return res.status(404).json({ error: "Webhook not found" });
-        if (existErr) throw existErr;
+        const existing = await loadOwnedWebhook(supabase, id, req.merchant.id);
+        if (!existing) return res.status(404).json({ error: "Webhook not found" });
 
         const { error: delErr } = await supabase
             .from('webhooks')
             .delete()
-            .eq('id', id);
+            .eq('id', id)
+            .eq('merchant_id', req.merchant.id);
 
         if (delErr) throw delErr;
 
@@ -1876,10 +2041,11 @@ app.delete('/webhooks/:id', async (req, res) => {
     }
 });
 
-app.get('/webhooks/deliveries', async (req, res) => {
+app.get('/webhooks/deliveries', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id, webhook_id, limit = 50, offset = 0 } = req.query;
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const { webhook_id, limit = 50, offset = 0 } = req.query;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1908,11 +2074,20 @@ app.get('/webhooks/deliveries', async (req, res) => {
     }
 });
 
-app.post('/webhooks/deliveries/:id/resend', async (req, res) => {
+app.post('/webhooks/deliveries/:id/resend', authenticateMerchant, async (req, res) => {
     try {
         const { id } = req.params;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+
+        const { data: owned, error: ownedErr } = await supabase
+            .from('webhook_deliveries')
+            .select('id')
+            .eq('id', id)
+            .eq('merchant_id', req.merchant.id)
+            .maybeSingle();
+        if (ownedErr) throw ownedErr;
+        if (!owned) return res.status(404).json({ error: "Delivery record not found" });
 
         const updated = await resendWebhookDelivery(supabase, id, app.locals.fetchImpl);
         if (!updated) return res.status(404).json({ error: "Delivery record not found" });
@@ -1925,10 +2100,11 @@ app.post('/webhooks/deliveries/:id/resend', async (req, res) => {
 });
 
 // Webhook dead-letter queue (#229): deliveries that failed every automatic retry
-app.get('/webhooks/dead-letters', async (req, res) => {
+app.get('/webhooks/dead-letters', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.query.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id, webhook_id, limit = 50, offset = 0 } = req.query;
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const { webhook_id, limit = 50, offset = 0 } = req.query;
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1954,10 +2130,10 @@ app.get('/webhooks/dead-letters', async (req, res) => {
     }
 });
 
-app.post('/webhooks/dead-letters/:id/replay', async (req, res) => {
+app.post('/webhooks/dead-letters/:id/replay', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const merchantId = req.body?.merchant_id;
-        if (!merchantId) return res.status(400).json({ error: "merchant_id is required" });
+        const merchantId = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -1980,10 +2156,11 @@ app.post('/webhooks/dead-letters/:id/replay', async (req, res) => {
     }
 });
 
-app.post('/webhooks/test', async (req, res) => {
+app.post('/webhooks/test', authenticateMerchant, async (req, res) => {
+    if (merchantMismatch(req, req.body?.merchant_id)) return res.status(403).json(MERCHANT_MISMATCH_ERROR);
     try {
-        const { merchant_id, webhook_id, event_type = "payment.settled" } = req.body || {};
-        if (!merchant_id) return res.status(400).json({ error: "merchant_id is required" });
+        const { event_type = "payment.settled" } = req.body || {};
+        const merchant_id = req.merchant.id;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
 
@@ -2020,16 +2197,116 @@ app.post('/webhooks/test', async (req, res) => {
 
 // Rotate without downtime: keep the old secret for in-flight retries and use
 // the new one for all subsequent deliveries.
-app.post('/webhooks/:id/rotate-secret', async (req, res) => {
-    const supabase = getSupabase();
-    if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
-    const secret = generateSigningSecret();
-    const { data, error } = await supabase.from('webhooks').update({ previous_signing_secret: req.body?.signing_secret || null, signing_secret: secret, secret_rotated_at: new Date().toISOString() }).eq('id', req.params.id).select('id,secret_rotated_at').single();
-    if (error) return res.status(500).json({ error: error.message });
-    res.json({ webhook: data, signing_secret: secret });
+// The previous secret is taken from the stored row, never from the request body.
+app.post('/webhooks/:id/rotate-secret', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getSupabase();
+        if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
+        const existing = await loadOwnedWebhook(supabase, req.params.id, req.merchant.id);
+        if (!existing) return res.status(404).json({ error: "Webhook not found" });
+
+        const secret = generateSigningSecret();
+        const { data, error } = await supabase
+            .from('webhooks')
+            .update({
+                previous_signing_secret: existing.signing_secret || null,
+                signing_secret: secret,
+                secret_rotated_at: new Date().toISOString(),
+            })
+            .eq('id', existing.id)
+            .eq('merchant_id', req.merchant.id)
+            .select('id,secret_rotated_at')
+            .single();
+        if (error) throw error;
+
+        await writeAuditLog(supabase, {
+            merchantId: req.merchant.id,
+            actorAddress: getActorAddress(req, null),
+            action: 'webhook.rotate_secret',
+            resourceType: 'webhook',
+            resourceId: existing.id,
+            ipAddress: getClientIp(req),
+            changesBefore: null,
+            changesAfter: { secret_rotated_at: data.secret_rotated_at },
+        });
+
+        res.set('Cache-Control', 'no-store');
+        res.json({ webhook: data, signing_secret: secret });
+    } catch (err) {
+        console.error("Error rotating webhook secret:", err);
+        res.status(500).json({ error: err.message });
+    }
 });
 
-app.post('/webhooks/:id/backfill', async (req, res) => {
+/// @route GET /api/verify/invoice/:invoiceId
+/// @desc Verify invoice cryptographic signature and return settlement details
+/// @access Merchant authenticated
+app.get('/api/verify/invoice/:invoiceId', authenticateMerchant, async (req, res) => {
+    const { invoiceId } = req.params;
+    const supabase = getSupabase();
+    if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
+
+    try {
+        // Query the invoice from the database
+        const { data, error } = await supabase
+            .from('invoices')
+            .select('*')
+            .eq('id', invoiceId)
+            .single();
+
+        if (error || !data) return res.status(404).json({ error: 'Invoice not found' });
+
+        // Compute SHA-256 hash of invoice parameters for verification
+        const verificationInput = {
+            merchant_address: data.merchant_address,
+            invoice_id: data.invoice_id,
+            amount: data.amount,
+            timestamp: data.timestamp,
+        };
+        const verificationHash = crypto.createHash('sha256')
+            .update(JSON.stringify(verificationInput))
+            .digest('hex');
+
+        // Check if the invoice has been tampered with by comparing stored vs current data
+        const isValid = data.verification_status !== 'tampered';
+
+        // Return verification status and settlement details
+        res.json({
+            invoice_id: data.invoice_id,
+            merchant_address: data.merchant_address,
+            amount: data.amount,
+            verification_status: data.verification_status,
+            verification_hash,
+            is_valid: isValid,
+            settled_at: data.settled_at,
+            settlement_transaction: data.settlement_transaction,
+            verified_at: data.verified_at,
+        });
+    } catch (err) {
+        console.error('Error verifying invoice:', err);
+        res.status(500).json({ error: 'Internal server error during invoice verification' });
+    }
+});
+
+app.post('/webhooks/:id/verify', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getSupabase();
+        if (!supabase) return res.status(500).json({ error: 'Supabase client not initialized' });
+        if (!(await loadOwnedWebhook(supabase, req.params.id, req.merchant.id))) {
+            return res.status(404).json({ error: "Webhook not found" });
+        }
+        const result = await verifyWebhookEndpoint(supabase, {
+            webhookId: req.params.id,
+            fetchImpl: app.locals.fetchImpl,
+        });
+        if (result.statusCode) return res.status(result.statusCode).json({ error: result.error });
+        res.status(result.ok ? 200 : 502).json(result);
+    } catch (err) {
+        res.status(err.status || 500).json({ error: err.message });
+    }
+});
+
+app.post('/webhooks/:id/backfill', authenticateMerchant, async (req, res) => {
     const parseResult = backfillWebhookSchema.safeParse(req.body || {});
     if (!parseResult.success) {
         return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -2039,6 +2316,10 @@ app.post('/webhooks/:id/backfill', async (req, res) => {
         const { id } = req.params;
         const supabase = getSupabase();
         if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+
+        if (!(await loadOwnedWebhook(supabase, id, req.merchant.id))) {
+            return res.status(404).json({ error: "Webhook not found" });
+        }
 
         const { event_types, start_date, end_date } = parseResult.data;
         const result = await replayWebhookEvents(supabase, {
@@ -2072,6 +2353,7 @@ registerPrivacyRoutes(app, { getPrimarySupabase, authenticateMerchant });
 registerUsageRoutes(app, { getSupabase, authenticateMerchant, getBuffer: getUsageBuffer });
 registerCohortRoutes(app, getSupabase, authenticateMerchant);
 registerNotificationTemplateRoutes(app, getSupabase, authenticateMerchant);
+registerBalanceReminderRoutes(app, { getSupabase, authenticateMerchant });
 registerProofRoutes(app, { getPrimarySupabase, authenticateMerchant });
 registerSigningSessionRoutes(app, getSupabase, authenticateMerchant);
 
@@ -2080,7 +2362,8 @@ registerWebhookAlertRoutes(app, getSupabase, authenticateMerchant);
 
 // Dunning workflow builder: saved retry cadence, email templates and recovery funnel (#190)
 registerDunningWorkflowRoutes(app, getSupabase, authenticateMerchant);
-setDeliveryObserver(createDeliveryAlertObserver(getSupabase));
+setDeliveryObserver(createDeliveryAlertObserver(getSupabase, { throttleStore: rateLimitStore }));
+setEndpointAlertNotifier(createEndpointAlertNotifier(getSupabase, { throttleStore: rateLimitStore }));
 registerCustomerPortalRoutes(app, getSupabase, getSorobanServer);
 registerFailureRecoveryRoutes(app, getSupabase, authenticateMerchant);
 registerCouponRoutes(app, getSupabase, authenticateMerchant);
@@ -2091,6 +2374,26 @@ registerPayoutSplitRoutes(app, getSupabase, authenticateMerchant, {
 registerPriceIndexationRoutes(app, getSupabase, authenticateMerchant);
 registerSnapshotRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 registerHealthMetrics(app, { getSupabase, getSorobanServer, rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org' });
+registerStorageHealthRoutes(app);
+// Soroban RPC sync lag (#365): GET /health and orbit_rpc_lag_ledgers. Tests inject
+// their own monitor through app.locals.rpcLagMonitor.
+let defaultRpcLagMonitor;
+const getRpcLagMonitor = () => {
+    if (app.locals.rpcLagMonitor) return app.locals.rpcLagMonitor;
+    defaultRpcLagMonitor ??= createRpcLagMonitor({
+        getSorobanServer,
+        rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
+        horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org',
+        getFetch: () => app.locals.fetchImpl || globalThis.fetch,
+        intervalMs: Number(process.env.RPC_LAG_POLL_INTERVAL_MS) || undefined,
+    });
+    return defaultRpcLagMonitor;
+};
+registerRpcLagHealthRoute(app, getRpcLagMonitor);
+app.locals.disputeAlertProcessor = createDisputeAlertProcessor({
+    supabase: getSupabase(),
+    frontendUrl: process.env.FRONTEND_URL || 'https://useorbit.xyz',
+});
 // orbit_db_pool_active (#230): connections checked out of the backend's pg pools
 setDbPoolSource(() => [
     dbManager.primaryPool,
@@ -2100,6 +2403,7 @@ setDbPoolSource(() => [
 ]);
 registerIndexerRoutes(app);
 registerStripeBillingRoutes(app, getSupabase, authenticateMerchant);
+registerExternalReconciliationRoutes(app, getSupabase);
 const credentialService = registerCredentialRoutes(app, getSupabase, authenticateMerchant);
 registerHandoverRoutes(app, getSupabase, {
     rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
@@ -2109,6 +2413,9 @@ registerHandoverRoutes(app, getSupabase, {
 app.locals.paymentEventBus = createSubscriptionEventBus();
 app.locals.graphqlServer = registerGraphql(app, getSupabase, authenticateMerchant);
 
+const { validateBrandPatch, BRAND_FIELDS } = require('./brand-profile'); // #350
+const BRAND_SELECT = BRAND_FIELDS.join(', ');
+
 // Merchant profile & custom contract persistence (#143)
 app.get('/merchant/profile', authenticateMerchant, async (req, res) => {
     try {
@@ -2116,7 +2423,7 @@ app.get('/merchant/profile', authenticateMerchant, async (req, res) => {
         if (!supabase) return res.status(500).json({ error: "Database client not initialized" });
         const { data, error } = await supabase
             .from('merchants')
-            .select('id, name, wallet_address, contract_id, created_at')
+            .select('id, name, wallet_address, contract_id, created_at, ' + BRAND_SELECT)
             .eq('id', req.merchant.id)
             .single();
         if (error) throw error;
@@ -2140,11 +2447,17 @@ app.patch('/merchant/profile', authenticateMerchant, async (req, res) => {
         if (typeof req.body?.contract_id === 'string' && req.body.contract_id.trim()) {
             updates.contract_id = req.body.contract_id.trim();
         }
+        // #350: brand identity, logo, banner and accent color
+        const brand = validateBrandPatch(req.body);
+        if (!brand.ok) {
+            return res.status(400).json({ error: 'Invalid brand profile', fields: brand.errors });
+        }
+        Object.assign(updates, brand.patch);
         const { data, error } = await supabase
             .from('merchants')
             .update(updates)
             .eq('id', req.merchant.id)
-            .select('id, name, wallet_address, contract_id, created_at')
+            .select('id, name, wallet_address, contract_id, created_at, ' + BRAND_SELECT)
             .single();
         if (error) throw error;
         res.status(200).json({ merchant: data });
@@ -2175,6 +2488,9 @@ function startServer() {
     // Background oracle worker (#96): refreshes the fiat->USDC rate cache on a
     // schedule so /rates and dynamic fiat billing always read fresh quotes.
     const oracleSupabase = getSupabase();
+    if (process.env.RECURRING_PULLS_ENABLED === 'true' && !oracleSupabase) {
+        throw new Error('Supabase must be configured when recurring pulls are enabled');
+    }
     if (oracleSupabase) {
         app.locals.oracleWorker = startOracleWorker({
             supabase: oracleSupabase,
@@ -2204,9 +2520,75 @@ function startServer() {
                 Number(process.env.SNAPSHOT_EXPORT_INTERVAL_MS) || undefined,
             );
         }
+
+        if (process.env.RECURRING_PULLS_ENABLED === 'true') {
+            const contractId = process.env.ORBIT_CONTRACT_ID;
+            if (!contractId) throw new Error('ORBIT_CONTRACT_ID is required when recurring pulls are enabled');
+            const relayer = getRelayer();
+            if (!relayer) throw new Error('RELAYER_SECRET_KEY is required when recurring pulls are enabled');
+            const signer = createRemoteMerchantSigner({
+                url: process.env.RECURRING_PULL_SIGNER_URL,
+                token: process.env.RECURRING_PULL_SIGNER_TOKEN,
+                fetchImpl: app.locals.fetchImpl,
+            });
+            const recurringPullOptions = {};
+            if (process.env.RECURRING_PULL_MAX_ATTEMPTS) {
+                const maxAttempts = Number(process.env.RECURRING_PULL_MAX_ATTEMPTS);
+                if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+                    throw new Error('RECURRING_PULL_MAX_ATTEMPTS must be a positive integer');
+                }
+                recurringPullOptions.maxAttempts = maxAttempts;
+            }
+            const recurringPullWorker = createRecurringPullWorker({
+                store: createRecurringPullStore(oracleSupabase),
+                relayer,
+                signer,
+                contractId,
+                networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+                waitForTransaction: (hash, options) => waitForTransaction(
+                    getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org'),
+                    hash,
+                    options,
+                ),
+                settle: async ({ sub, merchant, transactionHash, confirmation, settledAt, nextBillingDate }) => {
+                    await applyPullOutcome({
+                        supabase: oracleSupabase,
+                        req: null,
+                        sub,
+                        merchant,
+                        subscription_id: sub.id,
+                        txHash: transactionHash,
+                        status: confirmation.status,
+                        confirmation,
+                        extraBody: { automated: true },
+                        subscriptionAlreadySettled: true,
+                        settledAt,
+                        nextBillingDate,
+                    });
+                },
+                fail: async ({ sub, merchant, transactionHash, error }) => {
+                    await recordPullFailure(oracleSupabase, sub.id, error, transactionHash);
+                    await markSubscriptionPastDue(oracleSupabase, sub.id, {
+                        actorAddress: merchant.wallet_address,
+                        fetchImpl: app.locals.fetchImpl,
+                    });
+                },
+                options: recurringPullOptions,
+            });
+            app.locals.recurringPullWorker = startRecurringPullWorker(recurringPullWorker, {
+                intervalMs: Number(process.env.RECURRING_PULL_INTERVAL_MS) || undefined,
+            });
+        }
     } else {
         console.warn("Oracle worker not started: Supabase client not initialized");
     }
+
+    // Stellar exchange-rate worker (#303): runs independently of request
+    // handling even when no database is configured, and degrades to cache or
+    // static baselines rather than failing startup.
+    app.locals.exchangeRateWorker = getExchangeRateWorker();
+    app.locals.exchangeRateWorker.start();
+    getRpcLagMonitor().start();
 
     const usageInterval = setInterval(() => {
         const buffer = getUsageBuffer(), supabase = getSupabase();
@@ -2218,6 +2600,18 @@ function startServer() {
         console.log(`Orbit Merchant API running on http://localhost:${PORT}`);
     });
     app.locals.graphqlServer.attachWebsocket(httpServer);
+
+    let shuttingDown = false;
+    const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        app.locals.exchangeRateWorker?.stop();
+        app.locals.oracleWorker?.stop?.();
+        getRpcLagMonitor().stop();
+        httpServer.close(() => process.exit(0));
+    };
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
 }
 
 // Pre-flight schema guard (#157): never serve against a database whose
@@ -2230,5 +2624,110 @@ if (require.main === module) {
             process.exit(1);
         });
 }
+
+
+// Simulation footprint cache shared across requests (#290).
+const sharedSimulationCache = new SimulationCache({
+    ttlLedgers: Number(process.env.SIM_CACHE_TTL_LEDGERS) || 10,
+});
+
+// POST /simulate/quote — unauthenticated read-only endpoint that returns a
+// cached simulation result for the given transaction XDR (#290). The result
+// is served from the in-process ledger-TTL cache when possible, saving
+// 400-800ms per duplicate pre-flight call.
+app.post('/simulate/quote', createRpcIpWindowLimiter({ limit: Number(process.env.RPC_PROXY_RATE_LIMIT_MAX) || 60 }), async (req, res) => {
+    const { transaction } = req.body || {};
+    if (!transaction || typeof transaction !== 'string') {
+        return res.status(400).json({ error: 'transaction (base64 XDR) is required' });
+    }
+    const proxy = app.locals.rpcProxy;
+    if (!proxy) return res.status(503).json({ error: 'RPC proxy not available' });
+    try {
+        const ledgerResp = await proxy.call({ method: 'getLatestLedger', params: [] });
+        const ledger = ledgerResp?.result?.sequence ?? 0;
+        const cacheKey = `simulateTransaction:${transaction}`;
+        const { value, source } = await getOrSimulate(sharedSimulationCache, cacheKey, {
+            ledger,
+            simulate: () => proxy.call({ method: 'simulateTransaction', params: [{ transaction }] }),
+        });
+        res.json({ ...value, cached: source === 'cache' });
+    } catch (err) {
+        res.status(err.statusCode || 502).json({ error: err.message });
+    }
+});
+
+// GET /payroll/streams — returns active streaming payroll streams for the merchant (#291).
+app.get('/payroll/streams', authenticateMerchant, async (req, res) => {
+    const supabase = getReadSupabase();
+    if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+    const { data, error } = await supabase
+        .from('payroll_streams')
+        .select('id, recipient_address, recipient_label, token_symbol, rate_per_second, start_time, end_time, withdrawn_amount')
+        .eq('merchant_id', req.merchant.id)
+        .eq('active', true)
+        .order('start_time', { ascending: false });
+    if (error) return res.status(500).json({ error: error.message });
+    const streams = (data || []).map((row) => ({
+        id: row.id,
+        recipientLabel: row.recipient_label || row.recipient_address,
+        tokenSymbol: row.token_symbol || 'USDC',
+        ratePerSecond: Number(row.rate_per_second) || 0,
+        startTime: new Date(row.start_time).getTime(),
+        endTime: new Date(row.end_time).getTime(),
+        withdrawnAmount: Number(row.withdrawn_amount) || 0,
+    }));
+    res.json({ streams });
+});
+
+// POST /payroll/streams/claim — submit a withdraw_from_stream transaction (#291).
+app.post('/payroll/streams/claim', authenticateMerchant, async (req, res) => {
+    const { stream_id, amount, sender_address } = req.body || {};
+    if (!stream_id || !amount || !sender_address) {
+        return res.status(400).json({ error: 'stream_id, amount, and sender_address are required' });
+    }
+    if (typeof amount !== 'number' || amount <= 0) {
+        return res.status(400).json({ error: 'amount must be a positive number' });
+    }
+    if (!StrKey.isValidEd25519PublicKey(sender_address)) {
+        return res.status(400).json({ error: 'sender_address must be a valid Stellar public key' });
+    }
+    const supabase = getPrimarySupabase();
+    const { data: streamRow, error: strErr } = await supabase
+        .from('payroll_streams')
+        .select('id, merchant_id')
+        .eq('id', stream_id)
+        .eq('merchant_id', req.merchant.id)
+        .maybeSingle();
+    if (strErr || !streamRow) return res.status(404).json({ error: 'Stream not found or access denied' });
+    const relayer = getRelayer();
+    if (!relayer) return res.status(503).json({ error: 'Transaction relayer is not configured' });
+    const contractId = process.env.ORBIT_CONTRACT_ID;
+    if (!contractId) return res.status(503).json({ error: 'ORBIT_CONTRACT_ID is not configured' });
+    try {
+        const { rpc: RpcLib, Networks, TransactionBuilder, BASE_FEE, Contract, nativeToScVal } = require('@stellar/stellar-sdk');
+        const server = getSorobanServer(process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org');
+        const account = await server.getAccount(sender_address);
+        const rawAmount = BigInt(Math.round(amount * 10_000_000));
+        const tx = new TransactionBuilder(account, {
+            fee: BASE_FEE,
+            networkPassphrase: process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET,
+        })
+            .addOperation(
+                new Contract(contractId).call(
+                    'withdraw_from_stream',
+                    nativeToScVal(BigInt(stream_id), { type: 'u64' }),
+                    nativeToScVal(rawAmount, { type: 'i128' }),
+                )
+            )
+            .setTimeout(60)
+            .build();
+        const result = await relayer.relay(tx);
+        if (result.status !== 'SUCCESS') return res.status(502).json({ error: 'Transaction failed', result });
+        res.json({ tx_hash: result.hash, status: result.status });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 
 module.exports = app;

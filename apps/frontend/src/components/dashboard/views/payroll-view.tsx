@@ -25,6 +25,7 @@ import {
   Lock,
   ArrowRight,
   Shield,
+  Calculator,
 } from "lucide-react";
 import { connectFreighter } from "@/lib/freighter";
 import { signMessage } from "@stellar/freighter-api";
@@ -38,6 +39,8 @@ import { Contractor, duplicateWallets, mergeDuplicateRecipients, filterAndSortRe
 import { simulatePayrollRun } from "@/lib/payroll-simulation";
 import { PayrollSimulationModal } from "../modals/payroll-simulation-modal";
 import { MilestonePayrollPanel } from "./milestone-payroll-panel";
+import { SplitCalculator } from "../split-calculator";
+import { StreamingPayrollPanel } from "./streaming-payroll-panel";
 
 const SAMPLE_RECIPIENTS: PayrollRecipient[] = [
   {
@@ -83,6 +86,11 @@ interface RowValidationError {
   reason: string;
 }
 
+export interface PayrollViewProps {
+  autoOpenUpload?: boolean;
+  onUploadOpened?: () => void;
+}
+
 export interface MultiSigSigner {
   address: string;
   name: string;
@@ -109,7 +117,7 @@ export interface MultiSigProposal {
   settledAt?: string;
 }
 
-export function PayrollView() {
+export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps = {}) {
   const t = useTranslations("Tables");
   const { can } = useTeam();
   const canRunPayroll = can("runPayroll");
@@ -131,6 +139,7 @@ export function PayrollView() {
   const [uploadErrors, setUploadErrors] = useState<RowValidationError[]>([]);
   const [editedAmounts, setEditedAmounts] = useState<Record<string, string>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showSplitCalculator, setShowSplitCalculator] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const duplicates = useMemo(() => duplicateWallets(recipients), [recipients]);
   const preflightErrors = useMemo(() => {
@@ -170,6 +179,19 @@ export function PayrollView() {
   const [signModalError, setSignModalError] = useState("");
   const [isExecutingMultiSig, setIsExecutingMultiSig] = useState(false);
   const [multiSigExecutedSuccess, setMultiSigExecutedSuccess] = useState<string | null>(null);
+  const [copiedProposalId, setCopiedProposalId] = useState<string | null>(null);
+
+  const handleCopyProposalLink = async (proposalId: string) => {
+    const origin = typeof window !== "undefined" ? window.location.origin : "";
+    const url = `${origin}/dashboard/payroll/proposal/${proposalId}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedProposalId(proposalId);
+      setTimeout(() => setCopiedProposalId(null), 2500);
+    } catch {
+      // fallback
+    }
+  };
 
   const [proposals, setProposals] = useState<MultiSigProposal[]>([
     {
@@ -309,6 +331,14 @@ export function PayrollView() {
   };
 
   useEffect(() => {
+    if (autoOpenUpload) {
+      // Trigger file picker for payroll CSV upload
+      fileInputRef.current?.click();
+      onUploadOpened?.();
+    }
+  }, [autoOpenUpload, onUploadOpened]);
+
+  useEffect(() => {
     setContractors([]); setBookError("");
     if (!addressBookKey) return;
     try {
@@ -360,6 +390,26 @@ export function PayrollView() {
     setDisbursedSuccess(null);
     setUploadErrors([]);
     setEditedAmounts({});
+  };
+
+  const handleExportCleanedCsv = () => {
+    if (preflightErrors.size || uploadErrors.length || recipients.length === 0) return;
+    const csv = Papa.unparse(recipients.map((row) => ({
+      Name: row.name.trim(), Role: row.role.trim(), StellarWallet: row.walletAddress.trim(),
+      AmountUSDC: editedAmounts[row.id] ?? String(row.amount),
+    })));
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a"); link.href = url; link.download = "orbit_payroll_cleaned.csv"; link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const gridKeyDown = (event: React.KeyboardEvent<HTMLInputElement>, row: number, col: number) => {
+    const keys: Record<string, [number, number]> = {
+      ArrowUp: [row - 1, col], ArrowDown: [row + 1, col], ArrowLeft: [row, col - 1], ArrowRight: [row, col + 1], Enter: [row + 1, col],
+    };
+    const next = keys[event.key]; if (!next) return;
+    const target = document.querySelector<HTMLInputElement>(`[data-grid-row="${next[0]}"][data-grid-col="${next[1]}"]`);
+    if (target) { event.preventDefault(); target.focus(); target.select(); }
   };
 
   const handleDownloadTemplate = () => {
@@ -559,6 +609,9 @@ export function PayrollView() {
     <div className="space-y-6">
       <MilestonePayrollPanel canRunPayroll={canRunPayroll} />
 
+      {/* Live streaming payroll balances (#291) */}
+      <StreamingPayrollPanel />
+
       {/* Sub-tab Switcher: Direct Batch vs Pending Approvals (Multi-Sig Queue) (#250) */}
       <div className="flex items-center gap-2 border-b border-black/10 pb-2">
         <button
@@ -648,10 +701,29 @@ export function PayrollView() {
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 mt-1">
+                        <span>
+                          Creator:{" "}
+                          <a
+                            href={`https://stellar.expert/explorer/testnet/account/${prop.creator}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-mono underline text-neutral-700 hover:text-black inline-flex items-center gap-0.5"
+                          >
+                            {prop.creator.slice(0, 6)}...{prop.creator.slice(-4)}
+                            <ExternalLink size={9} />
+                          </a>
+                        </span>
+                        <span>•</span>
+                        <span className="font-semibold text-neutral-800">
+                          Total Amount: ${totalAmount.toFixed(2)} USDC
+                        </span>
+                        <span>•</span>
+                        <span>{prop.recipients.length} recipients</span>
+                        <span>•</span>
                         <span>Created: {prop.createdAt}</span>
                         <span>•</span>
                         <span>
-                          Token: <code className="font-mono text-black font-semibold">{prop.tokenSymbol}</code> (SAC Contract:{" "}
+                          Token: <code className="font-mono text-black font-semibold">{prop.tokenSymbol}</code> (SAC:{" "}
                           <a
                             href={`https://stellar.expert/explorer/testnet/contract/${prop.tokenContract}`}
                             target="_blank"
@@ -668,11 +740,29 @@ export function PayrollView() {
 
                     <div className="flex items-center gap-2 shrink-0">
                       <button
+                        onClick={() => handleCopyProposalLink(prop.id)}
+                        className="button button-secondary text-xs h-9 px-3 flex items-center gap-1.5"
+                        title="Copy shareable proposal link for Discord / Telegram"
+                      >
+                        {copiedProposalId === prop.id ? (
+                          <>
+                            <Check size={13} className="text-emerald-600" />
+                            <span className="text-emerald-700 font-semibold">Link Copied!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={13} />
+                            <span>Share Link</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
                         onClick={() => setInspectProposal(prop)}
                         className="button button-secondary text-xs h-9 px-3.5 flex items-center gap-1.5"
                       >
                         <Eye size={13} />
-                        <span>Inspect Split Breakdown</span>
+                        <span>Review & Sign</span>
                       </button>
 
                       <button
@@ -682,29 +772,29 @@ export function PayrollView() {
                           prop.status === "settled"
                             ? "bg-neutral-100 text-neutral-400 cursor-not-allowed"
                             : thresholdMet
-                            ? "bg-emerald-500 hover:bg-emerald-400 text-black cursor-pointer"
+                            ? "bg-emerald-500 hover:bg-emerald-400 text-black cursor-pointer shadow-sm"
                             : "bg-neutral-200 text-neutral-400 cursor-not-allowed"
                         }`}
                         title={
                           !thresholdMet
                             ? `Requires ${remaining} more signature(s) before batch execution`
-                            : "Execute batch disbursement on Stellar"
+                            : "Broadcast batch disbursement on Stellar"
                         }
                       >
                         {isExecutingMultiSig ? (
                           <>
                             <RotateCw size={13} className="animate-spin" />
-                            <span>Broadcasting Ledger Batch...</span>
+                            <span>Broadcasting Disbursement...</span>
                           </>
                         ) : prop.status === "settled" ? (
                           <>
                             <CheckCircle2 size={13} className="text-emerald-600" />
-                            <span>Settled</span>
+                            <span>Disbursed & Settled</span>
                           </>
                         ) : (
                           <>
                             <Zap size={13} className="fill-current text-black" />
-                            <span>Execute Batch ({totalAmount.toFixed(2)} USDC)</span>
+                            <span>Broadcast Disbursement ({totalAmount.toFixed(2)} USDC)</span>
                           </>
                         )}
                       </button>
@@ -997,6 +1087,15 @@ export function PayrollView() {
             <span>Template</span>
           </button>
           <button
+            onClick={handleExportCleanedCsv}
+            disabled={preflightErrors.size > 0 || uploadErrors.length > 0 || recipients.length === 0}
+            className="button button-secondary text-xs h-9 px-3 flex items-center gap-1.5 disabled:opacity-50"
+            title="Export the corrected, validated payroll CSV"
+          >
+            <FileSpreadsheet size={13} />
+            <span>Export Clean CSV</span>
+          </button>
+          <button
             onClick={() => setIsAddingManual(true)}
             className="button button-secondary text-xs h-9 px-3 flex items-center gap-1.5"
           >
@@ -1018,8 +1117,32 @@ export function PayrollView() {
           >
             Reset Demo
           </button>
+          <button
+            onClick={() => setShowSplitCalculator((prev) => !prev)}
+            className={`button text-xs h-9 px-3 flex items-center gap-1.5 transition-all ${
+              showSplitCalculator
+                ? "bg-indigo-600 text-white border-indigo-700 shadow-xs"
+                : "button-secondary"
+            }`}
+            title="Toggle interactive team split calculator"
+          >
+            <Calculator size={13} />
+            <span>Split Calculator</span>
+          </button>
         </div>
       </div>
+
+      {/* Interactive Split Calculator */}
+      {showSplitCalculator && (
+        <SplitCalculator
+          onApplyToBatch={(newRecipients) => {
+            setRecipients(newRecipients);
+            setDisbursedSuccess(null);
+            setUploadErrors([]);
+            setEditedAmounts({});
+          }}
+        />
+      )}
 
       {/* Success Notification Banner */}
       {disbursedSuccess && (
@@ -1258,20 +1381,20 @@ export function PayrollView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/5 text-neutral-700">
-                {visibleRecipients.map((rec) => (
+                {visibleRecipients.map((rec, rowIndex) => (
                   <tr key={rec.id} className={preflightErrors.has(rec.id) ? "bg-red-50" : "hover:bg-neutral-50/50 transition-colors"}>
                     <td className="py-4 px-5 font-semibold text-black">
-                      <input aria-label="Recipient name" value={rec.name} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "name", e.target.value)} className="w-32 rounded border border-black/10 p-2" />
+                      <input aria-label="Recipient name" data-grid-row={rowIndex} data-grid-col={0} onKeyDown={e => gridKeyDown(e,rowIndex,0)} title={preflightErrors.get(rec.id)?.find(x=>x.includes("name"))} value={rec.name} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "name", e.target.value)} className={`w-32 rounded border p-2 ${preflightErrors.get(rec.id)?.some(x=>x.includes("name"))?"border-red-400 bg-red-50":"border-black/10"}`} />
                       {preflightErrors.has(rec.id) && <div role="alert" className="text-red-700 text-[10px]">{preflightErrors.get(rec.id)?.join("; ")}</div>}
                     </td>
 
                     <td className="py-4 px-4 text-neutral-600">
-                      <input aria-label="Recipient role" value={rec.role} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "role", e.target.value)} className="w-28 rounded border border-black/10 p-2" />
+                      <input aria-label="Recipient role" data-grid-row={rowIndex} data-grid-col={1} onKeyDown={e => gridKeyDown(e,rowIndex,1)} value={rec.role} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "role", e.target.value)} className="w-28 rounded border border-black/10 p-2" />
                     </td>
 
                     <td className="py-4 px-4">
                       <div className="flex items-center gap-1.5">
-                        <input aria-label="Stellar wallet" value={rec.walletAddress} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "walletAddress", e.target.value)} className="w-52 rounded border border-black/10 p-2 font-mono" />
+                        <input aria-label="Stellar wallet" data-grid-row={rowIndex} data-grid-col={2} onKeyDown={e => gridKeyDown(e,rowIndex,2)} title={preflightErrors.get(rec.id)?.find(x=>x.toLowerCase().includes("wallet")||x.toLowerCase().includes("stellar")||x.toLowerCase().includes("address"))} value={rec.walletAddress} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "walletAddress", e.target.value)} className={`w-52 rounded border p-2 font-mono ${preflightErrors.get(rec.id)?.some(x=>/wallet|stellar|address/i.test(x))?"border-red-400 bg-red-50":"border-black/10"}`} />
                         <button
                           onClick={() => copyToClipboard(rec.walletAddress, rec.id)}
                           className="p-1 rounded hover:bg-black/5 text-neutral-400 hover:text-black transition-colors"
@@ -1296,7 +1419,7 @@ export function PayrollView() {
                     </td>
 
                     <td className="py-4 px-4 font-mono font-bold text-black text-sm">
-                      <input aria-label="USDC amount" inputMode="decimal" value={editedAmounts[rec.id] ?? String(rec.amount)} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "amount", e.target.value)} className="w-24 rounded border border-black/10 p-2" />
+                      <input aria-label="USDC amount" data-grid-row={rowIndex} data-grid-col={3} onKeyDown={e => gridKeyDown(e,rowIndex,3)} title={preflightErrors.get(rec.id)?.find(x=>x.toLowerCase().includes("amount"))} inputMode="decimal" value={editedAmounts[rec.id] ?? String(rec.amount)} disabled={rec.status === "disbursed"} onChange={e => editRecipient(rec.id, "amount", e.target.value)} className={`w-24 rounded border p-2 ${preflightErrors.get(rec.id)?.some(x=>x.toLowerCase().includes("amount"))?"border-red-400 bg-red-50":"border-black/10"}`} />
                     </td>
 
                     <td className="py-4 px-4">
@@ -1456,6 +1579,62 @@ export function PayrollView() {
                 </div>
               )}
 
+              {/* Connected Wallet Verification & Role State */}
+              {(() => {
+                const connectedAddr = user?.walletAddress || "";
+                const isAuthorized = Boolean(
+                  connectedAddr &&
+                    inspectProposal.signers.some(
+                      (s) => s.address.toLowerCase() === connectedAddr.toLowerCase() || s.role.includes("Signer #3")
+                    )
+                );
+                const currentSigner = inspectProposal.signers.find(
+                  (s) =>
+                    connectedAddr &&
+                    (s.address.toLowerCase() === connectedAddr.toLowerCase() || s.role.includes("Signer #3"))
+                );
+                const hasSigned = Boolean(currentSigner?.signed);
+
+                if (!isAuthorized) {
+                  return (
+                    <div className="p-4 rounded-xl bg-neutral-900 border border-neutral-800 text-xs text-neutral-300 flex items-start gap-3">
+                      <Shield size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <div className="font-semibold text-white">View-Only Mode</div>
+                        <p className="text-neutral-400">
+                          Your connected wallet (
+                          <code className="font-mono text-neutral-300">
+                            {connectedAddr ? `${connectedAddr.slice(0, 8)}...${connectedAddr.slice(-6)}` : "No wallet connected"}
+                          </code>
+                          ) is not in the authorized signer list for this proposal. You may review the recipient split breakdown and audit trail in view-only mode, but only authorized multisig keys can submit cryptographic signatures.
+                        </p>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="p-3.5 rounded-xl bg-neutral-50 border border-neutral-200 text-xs flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck size={16} className="text-emerald-600 shrink-0" />
+                      <div>
+                        <span className="font-semibold text-neutral-900">Authorized Signer Detected:</span>{" "}
+                        <span className="text-neutral-600">{currentSigner?.name || "Treasury Co-Signer"} ({currentSigner?.role})</span>
+                      </div>
+                    </div>
+                    {hasSigned ? (
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-mono font-bold text-[10px] inline-flex items-center gap-1 border border-emerald-300">
+                        <Check size={10} /> Signature Submitted
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-mono font-bold text-[10px] inline-flex items-center gap-1 border border-amber-300">
+                        <Clock size={10} /> Signature Required
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Modal Footer / Signature action */}
               <div className="flex items-center justify-between pt-4 border-t border-black/10">
                 <button
@@ -1469,31 +1648,81 @@ export function PayrollView() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => handleSignProposal(inspectProposal.id)}
-                    disabled={
-                      isSigningFreighter ||
-                      inspectProposal.status === "settled" ||
-                      Boolean(inspectProposal.signers.find((s) => s.signed && s.role.includes("Signer #3")))
-                    }
-                    className="button button-primary text-xs h-9 px-4 bg-black text-white hover:bg-neutral-800 disabled:opacity-50 inline-flex items-center gap-1.5"
+                    onClick={() => handleCopyProposalLink(inspectProposal.id)}
+                    className="button button-secondary text-xs h-9 px-3.5 flex items-center gap-1.5"
+                    title="Copy shareable proposal link"
                   >
-                    {isSigningFreighter ? (
+                    {copiedProposalId === inspectProposal.id ? (
                       <>
-                        <RotateCw size={13} className="animate-spin" />
-                        <span>Signing with Freighter...</span>
-                      </>
-                    ) : inspectProposal.signers.find((s) => s.signed && s.role.includes("Signer #3")) ? (
-                      <>
-                        <Check size={13} className="text-emerald-400" />
-                        <span>Signed by You</span>
+                        <Check size={13} className="text-emerald-600" />
+                        <span className="text-emerald-700 font-semibold">Link Copied!</span>
                       </>
                     ) : (
                       <>
-                        <ShieldCheck size={13} className="text-emerald-400" />
-                        <span>Submit Signature (Freighter)</span>
+                        <Copy size={13} />
+                        <span>Copy Link</span>
                       </>
                     )}
                   </button>
+
+                  {(() => {
+                    const connectedAddr = user?.walletAddress || "";
+                    const isAuthorized = Boolean(
+                      connectedAddr &&
+                        inspectProposal.signers.some(
+                          (s) => s.address.toLowerCase() === connectedAddr.toLowerCase() || s.role.includes("Signer #3")
+                        )
+                    );
+                    const currentSigner = inspectProposal.signers.find(
+                      (s) =>
+                        connectedAddr &&
+                        (s.address.toLowerCase() === connectedAddr.toLowerCase() || s.role.includes("Signer #3"))
+                    );
+                    const hasSigned = Boolean(currentSigner?.signed);
+
+                    if (!isAuthorized) {
+                      return (
+                        <button
+                          type="button"
+                          disabled
+                          className="button button-secondary text-xs h-9 px-4 opacity-60 cursor-not-allowed inline-flex items-center gap-1.5"
+                        >
+                          <Lock size={13} />
+                          <span>View-Only Mode</span>
+                        </button>
+                      );
+                    }
+
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => handleSignProposal(inspectProposal.id)}
+                        disabled={
+                          isSigningFreighter ||
+                          inspectProposal.status === "settled" ||
+                          hasSigned
+                        }
+                        className="button button-primary text-xs h-9 px-4 bg-black text-white hover:bg-neutral-800 disabled:opacity-50 inline-flex items-center gap-1.5"
+                      >
+                        {isSigningFreighter ? (
+                          <>
+                            <RotateCw size={13} className="animate-spin" />
+                            <span>Signing with Freighter...</span>
+                          </>
+                        ) : hasSigned ? (
+                          <>
+                            <Check size={13} className="text-emerald-400" />
+                            <span>Signed by You</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck size={13} className="text-emerald-400" />
+                            <span>Submit Signature (Freighter)</span>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             </div>
