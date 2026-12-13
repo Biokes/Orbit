@@ -269,9 +269,18 @@
       "errors": {
         "nameRequired": "Veuillez saisir un nom.",
         "walletInvalid": "Saisissez une clé publique Stellar valide (commence par G, 56 caractères).",
-        "walletDuplicate": "Ce portefeuille fait déjà partie de l'équipe."
-      }
-    }
+        "walletDuplicate": "Ce portefeuille fait déjà partie de l'équipe.",
+        "server": "Impossible d'envoyer l'invitation : {message}"
+      },
+      "submitting": "Envoi…"
+    },
+    "loading": "Chargement des membres de l'équipe…",
+    "loadFailed": "Impossible de charger l'équipe : {message}",
+    "retry": "Réessayer",
+    "changeRole": "Changer le rôle",
+    "roleChangeFailed": "Impossible de changer le rôle : {message}",
+    "removeFailed": "Impossible de retirer le membre : {message}",
+    "demoNotice": "Mode démo : cette équipe est enregistrée uniquement dans ce navigateur."
   },
   "Checkout": {
     "loading": "Chargement du paiement sécurisé…",

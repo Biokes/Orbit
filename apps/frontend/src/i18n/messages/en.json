@@ -269,9 +269,18 @@
       "errors": {
         "nameRequired": "Please enter a name.",
         "walletInvalid": "Enter a valid Stellar public key (starts with G, 56 characters).",
-        "walletDuplicate": "This wallet is already on the team."
-      }
-    }
+        "walletDuplicate": "This wallet is already on the team.",
+        "server": "Could not send the invite: {message}"
+      },
+      "submitting": "Sending…"
+    },
+    "loading": "Loading team members…",
+    "loadFailed": "Could not load the team: {message}",
+    "retry": "Retry",
+    "changeRole": "Change role",
+    "roleChangeFailed": "Could not change the role: {message}",
+    "removeFailed": "Could not remove the member: {message}",
+    "demoNotice": "Demo mode: this team is saved only in this browser."
   },
   "Checkout": {
     "loading": "Loading secure checkout…",
