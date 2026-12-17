@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { resolveCheckoutTheme } from "./checkoutTheme";
 import { classifyLatency, probeRpcWithFallback } from "./rpcLatency";
-import { calculateSetupFeeBreakdown, initialAuthAmountWithSetupFee } from "./setupFee";
+import { calculateSetupFeeBreakdown, normalizeSetupFee } from "./setupFee";
 import { checkUsdcReadiness, usdcReadinessMessage } from "./usdcReadiness";
 import { formatPromoTerms, promoAuthorization, validatePromoCode } from "./promo";
 import {
@@ -100,6 +100,7 @@ import {
   shortHash,
   xShareUrl,
 } from "./receiptCard";
+import {
   DETECTION_TIMEOUT_MS,
   DETECTED_BADGE_LABEL,
   detectInstalledWallets,
@@ -1561,18 +1562,17 @@ customClasses = {},
         );
       }
 
-      // #299 + #368: with a promo or setup fee, initial authorization includes setup fee + first cycle
-      const baseAuthTerms = promoAuthorization(plan, appliedCoupon);
-      const authTerms = {
-        ...baseAuthTerms,
-        amount: initialAuthAmountWithSetupFee(baseAuthTerms.amount, setupFee),
-      };
+      // #368: the vault charges its amount every cycle, so a one-time fee cannot be folded
+      // into it. Refuse rather than overcharge until create_vault_with_setup_fee is wired in.
+      if (normalizeSetupFee(setupFee) > 0) {
+        throw new Error("Setup fees are not supported by this checkout yet.");
+      }
       // #299: with a promo, the vault and allowance follow the discounted schedule
       const authTerms = promoAuthorization(planToUse, appliedCoupon);
       setConfirming(true);
       setConfirmingSeconds(60);
 
-let hashes;
+      let hashes;
       if (isSwap) {
         hashes = {
           approvalHash: null,
@@ -2398,8 +2398,8 @@ let hashes;
           padding: '12px 14px',
           border: '1px solid #ef4444',
           borderRadius: 'var(--orbit-radius)',
-          background: actualTheme === 'dark' ? 'rgba(239, 68, 68, 0.15)' : '#fef2f2',
-          color: actualTheme === 'dark' ? '#fca5a5' : '#991b1b',
+          background: 'rgba(239, 68, 68, 0.15)',
+          color: 'inherit',
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
             <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: '#ef4444', display: 'inline-block' }} />

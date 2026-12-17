@@ -6833,6 +6833,25 @@ impl OrbitContract {
         employer_split: i128,
         contractor_split: i128,
     ) {
+        Self::resolve_dispute_with_ruling(
+            env,
+            arbiter,
+            escrow_id,
+            employer_split,
+            contractor_split,
+            false,
+        );
+    }
+
+    /// Mutual dual-signature release bypassing arbiter intervention (#346).
+    /// Both employer and contractor must authorize.
+    /// Balances must be conserved: employer_split + contractor_split == total deposited escrow balance remaining.
+    pub fn mutual_escrow_settlement(
+        env: Env,
+        escrow_id: u64,
+        employer_split: i128,
+        contractor_split: i128,
+    ) {
         let mut escrow = load_milestone_escrow(&env, escrow_id);
         escrow.employer.require_auth();
         escrow.contractor.require_auth();
@@ -6877,16 +6896,6 @@ impl OrbitContract {
         env.events().publish(
             (Symbol::new(&env, "mutual_escrow_settled"), escrow_id),
             (employer_split, contractor_split),
-        );
-    }
-
-        Self::resolve_dispute_with_ruling(
-            env,
-            arbiter,
-            escrow_id,
-            employer_split,
-            contractor_split,
-            false,
         );
     }
 
