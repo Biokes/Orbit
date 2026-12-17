@@ -36,6 +36,8 @@ import { PayrollRecipient, PayrollSimulationResult } from "../dashboard-types";
 import { useTeam } from "@/lib/team-context";
 import { useAuth } from "@/lib/auth-context";
 import { Contractor, duplicateWallets, mergeDuplicateRecipients, filterAndSortRecipients, parsePayrollAmount } from "@/lib/payroll";
+import { isDemoModeSession } from "@/lib/demo-mode";
+import { fetchPayrollContacts, savePayrollContact, deletePayrollContact } from "@/lib/api";
 import { simulatePayrollRun } from "@/lib/payroll-simulation";
 import { PayrollSimulationModal } from "../modals/payroll-simulation-modal";
 import { MilestonePayrollPanel } from "./milestone-payroll-panel";
@@ -122,7 +124,7 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   const { can } = useTeam();
   const canRunPayroll = can("runPayroll");
   const { user } = useAuth();
-  const addressBookKey = user?.id ? `orbit_contractors:${user.id}` : null;
+  const isDemoMode = isDemoModeSession(user?.id);
   const [contractors, setContractors] = useState<Contractor[]>([]);
   const [bookError, setBookError] = useState("");
   const [showAddressBook, setShowAddressBook] = useState(false);
@@ -130,7 +132,9 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   const deferredSearch = useDeferredValue(search);
   const [sortColumn, setSortColumn] = useState<"name" | "amount">("name");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
-  const [recipients, setRecipients] = useState<PayrollRecipient[]>(SAMPLE_RECIPIENTS);
+  const [recipients, setRecipients] = useState<PayrollRecipient[]>(() =>
+    isDemoMode ? SAMPLE_RECIPIENTS : []
+  );
   const [isExecuting, setIsExecuting] = useState(false);
   const [disbursedSuccess, setDisbursedSuccess] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
@@ -204,7 +208,7 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
       createdAt: "Nov 19, 2026, 18:30 UTC",
       creator: "GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG",
       status: "pending_signatures",
-      recipients: SAMPLE_RECIPIENTS,
+      recipients: isDemoMode ? SAMPLE_RECIPIENTS : [],
       signers: [
         {
           address: "GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG",
@@ -339,29 +343,65 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   }, [autoOpenUpload, onUploadOpened]);
 
   useEffect(() => {
-    setContractors([]); setBookError("");
-    if (!addressBookKey) return;
-    try {
-      const stored = JSON.parse(localStorage.getItem(addressBookKey) || "[]");
-      if (!Array.isArray(stored)) throw new Error("Invalid address book");
-      const verified = new Map<string, Contractor>();
-      for (const row of stored) if (typeof row.name === "string" && typeof row.role === "string" &&
-        typeof row.walletAddress === "string" && StrKey.isValidEd25519PublicKey(row.walletAddress) &&
-        typeof row.amount === "number" && Number.isFinite(row.amount) && parsePayrollAmount(row.amount.toFixed(7)) !== null) {
-        verified.set(row.walletAddress, row);
-      }
-      setContractors([...verified.values()]);
-    } catch { setBookError("The saved address book could not be read."); }
-  }, [addressBookKey]);
+    setContractors([]);
+    setBookError("");
+    if (isDemoMode || !user?.id) return;
+    const controller = new AbortController();
+    fetchPayrollContacts(controller.signal)
+      .then((rows) => {
+        setContractors(
+          rows.map((row) => ({
+            id: row.id,
+            name: row.name,
+            role: row.role || "",
+            walletAddress: row.wallet_address,
+            amount: Number(row.amount) || 0,
+          }))
+        );
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setBookError(err instanceof Error ? err.message : "The saved address book could not be loaded.");
+        }
+      });
+    return () => controller.abort();
+  }, [isDemoMode, user?.id]);
 
-  const saveContractor = (recipient: PayrollRecipient) => {
-    if (!addressBookKey || !StrKey.isValidEd25519PublicKey(recipient.walletAddress)) {
-      setBookError("Sign in and use a valid Stellar address before saving a contractor."); return;
+  const saveContractor = async (recipient: PayrollRecipient) => {
+    if (!user?.id || !StrKey.isValidEd25519PublicKey(recipient.walletAddress)) {
+      setBookError("Sign in and use a valid Stellar address before saving a contractor.");
+      return;
     }
-    const entry: Contractor = { name: recipient.name, role: recipient.role, walletAddress: recipient.walletAddress, amount: recipient.amount };
-    const next = [...contractors.filter((row) => row.walletAddress !== entry.walletAddress), entry];
-    try { localStorage.setItem(addressBookKey, JSON.stringify(next)); setContractors(next); setBookError(""); }
-    catch { setBookError("Saving failed. Check that browser storage is available."); }
+    if (isDemoMode) {
+      const entry: Contractor = {
+        name: recipient.name,
+        role: recipient.role,
+        walletAddress: recipient.walletAddress,
+        amount: recipient.amount,
+      };
+      setContractors((prev) => [...prev.filter((row) => row.walletAddress !== entry.walletAddress), entry]);
+      setBookError("");
+      return;
+    }
+    try {
+      const saved = await savePayrollContact({
+        name: recipient.name,
+        role: recipient.role,
+        wallet_address: recipient.walletAddress,
+        amount: recipient.amount,
+      });
+      const entry: Contractor = {
+        id: saved.id,
+        name: saved.name,
+        role: saved.role || "",
+        walletAddress: saved.wallet_address,
+        amount: Number(saved.amount) || recipient.amount,
+      };
+      setContractors((prev) => [entry, ...prev.filter((row) => row.walletAddress !== entry.walletAddress)]);
+      setBookError("");
+    } catch (err) {
+      setBookError(err instanceof Error ? err.message : "Saving contractor failed.");
+    }
   };
 
   const sortBy = (column: "name" | "amount") => {
@@ -386,7 +426,7 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   const readyCount = recipients.filter((r) => r.status === "ready").length;
 
   const handleLoadSampleCSV = () => {
-    setRecipients(SAMPLE_RECIPIENTS);
+    setRecipients(isDemoMode ? SAMPLE_RECIPIENTS : []);
     setDisbursedSuccess(null);
     setUploadErrors([]);
     setEditedAmounts({});
@@ -1339,10 +1379,16 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
             <button className="button button-secondary px-3 py-2" disabled={isExecuting} onClick={() => {
               setRecipients((previous) => [...previous, { ...contractor, id: crypto.randomUUID(), network: "stellar-testnet", status: "ready" }]); setDisbursedSuccess(null);
             }}>Quick add</button>
-            <button aria-label={`Remove ${contractor.name} from address book`} onClick={() => {
-              const next = contractors.filter((row) => row.walletAddress !== contractor.walletAddress);
-              try { if (addressBookKey) localStorage.setItem(addressBookKey, JSON.stringify(next)); setContractors(next); }
-              catch { setBookError("The contractor could not be removed from storage."); }
+            <button aria-label={`Remove ${contractor.name} from address book`} onClick={async () => {
+              if (!isDemoMode && contractor.id) {
+                try {
+                  await deletePayrollContact(contractor.id);
+                } catch (err) {
+                  setBookError(err instanceof Error ? err.message : "The contractor could not be removed.");
+                  return;
+                }
+              }
+              setContractors((prev) => prev.filter((row) => row.walletAddress !== contractor.walletAddress));
             }}>Remove</button>
           </div>)}
         </div>}

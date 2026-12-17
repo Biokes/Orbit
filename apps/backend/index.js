@@ -497,6 +497,28 @@ app.post('/plans', authenticateMerchant, verifyRequestSignature, async (req, res
 });
 
 // ==========================================
+// ROUTE 1b: GET /plans (List authenticated merchant's plans, newest first) (#401)
+// ==========================================
+app.get('/plans', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getReadSupabase();
+        if (!supabase) return res.status(500).json({ error: "Database client not initialized" });
+
+        const { data, error } = await supabase
+            .from('plans')
+            .select('*')
+            .eq('merchant_id', req.merchant.id)
+            .order('created_at', { ascending: false });
+
+        if (error) throw error;
+        res.status(200).json({ plans: data || [] });
+    } catch (err) {
+        console.error("Error listing plans:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ==========================================
 // ROUTE 2: GET /plans/:id (Fetch plan details for Checkout Widget)
 // ==========================================
 app.get('/plans/:id', async (req, res) => {
@@ -2729,5 +2751,136 @@ app.post('/payroll/streams/claim', authenticateMerchant, async (req, res) => {
     }
 });
 
+// ==========================================
+// PAYROLL CONTACTS (#403)
+// ==========================================
+const createPayrollContactSchema = z.object({
+    name: z.string().trim().min(1, 'name is required').max(255),
+    role: z.string().trim().max(255).optional().default(''),
+    wallet_address: z.string().trim().refine(
+        (val) => StrKey.isValidEd25519PublicKey(val),
+        { message: 'wallet_address must be a valid Stellar public key' }
+    ),
+    amount: z.coerce.number().finite().positive('amount must be a positive number'),
+});
+
+app.get('/payroll/contacts', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getReadSupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('payroll_contacts')
+            .select('id, merchant_id, name, role, wallet_address, amount, created_at')
+            .eq('merchant_id', req.merchant.id)
+            .order('created_at', { ascending: false });
+        if (error) throw error;
+        res.status(200).json({ contacts: data || [] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/payroll/contacts', authenticateMerchant, async (req, res) => {
+    const parseResult = createPayrollContactSchema.safeParse(req.body);
+    if (!parseResult.success) {
+        return res.status(400).json({ error: formatZodError(parseResult.error) });
+    }
+    const { name, role, wallet_address, amount } = parseResult.data;
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('payroll_contacts')
+            .upsert(
+                [{ merchant_id: req.merchant.id, name, role, wallet_address, amount }],
+                { onConflict: 'merchant_id,wallet_address' }
+            )
+            .select()
+            .single();
+        if (error) throw error;
+        res.status(201).json({ contact: data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.delete('/payroll/contacts/:id', authenticateMerchant, async (req, res) => {
+    const { id } = req.params;
+    if (!z.string().uuid().safeParse(id).success) {
+        return res.status(400).json({ error: 'Invalid contact id' });
+    }
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('payroll_contacts')
+            .delete()
+            .eq('id', id)
+            .eq('merchant_id', req.merchant.id)
+            .select()
+            .maybeSingle();
+        if (error) throw error;
+        if (!data) return res.status(404).json({ error: 'Contact not found' });
+        res.status(200).json({ deleted: true, id });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ==========================================
+// CHURN SURVEY RESPONSES (#402)
+// ==========================================
+const createChurnSurveySchema = z.object({
+    merchant_id: z.string().uuid('merchant_id must be a valid UUID'),
+    subscriber_wallet: z.string().trim().min(1, 'subscriber_wallet is required').max(255),
+    plan_id: z.string().uuid().nullable().optional(),
+    reason: z.string().trim().min(1, 'reason is required').max(255),
+    comment: z.string().trim().max(2000).nullable().optional(),
+    retention_accepted: z.boolean().optional().default(false),
+});
+
+app.post('/churn-surveys', async (req, res) => {
+    const parseResult = createChurnSurveySchema.safeParse(req.body);
+    if (!parseResult.success) {
+        return res.status(400).json({ error: formatZodError(parseResult.error) });
+    }
+    const { merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted } = parseResult.data;
+    try {
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('churn_survey_responses')
+            .insert([{
+                merchant_id,
+                subscriber_wallet,
+                plan_id: plan_id ?? null,
+                reason,
+                comment: comment ?? null,
+                retention_accepted,
+            }])
+            .select()
+            .single();
+        if (error) throw error;
+        res.status(201).json({ response: data });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/churn-surveys', authenticateMerchant, async (req, res) => {
+    try {
+        const supabase = getReadSupabase();
+        if (!supabase) return res.status(500).json({ error: 'Database client not initialized' });
+        const { data, error } = await supabase
+            .from('churn_survey_responses')
+            .select('id, merchant_id, subscriber_wallet, plan_id, reason, comment, retention_accepted, created_at')
+            .eq('merchant_id', req.merchant.id)
+            .order('created_at', { ascending: false });
+        if (error) throw error;
+        res.status(200).json({ responses: data || [] });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
 
 module.exports = app;

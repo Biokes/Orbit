@@ -22,15 +22,16 @@ import type { MultisigProposal, MultisigSigner } from "../dashboard-types";
 import { connectFreighter } from "@/lib/freighter";
 import {
   ORBIT_NETWORK_PASSPHRASE,
-  SEED_PROPOSALS,
   approvedSigners,
   avatarClass,
   buildProposalEnvelope,
+  getInitialMultisigProposals,
   initials,
   isThresholdMet,
   nextAdvancesSigner,
   proposalStateLabel,
 } from "@/lib/multisig";
+import { isDemoModeSession } from "@/lib/demo-mode";
 import { useAuth } from "@/lib/auth-context";
 
 const KIND_META: Record<MultisigProposal["kind"], { label: string; icon: typeof Zap }> = {
@@ -76,9 +77,17 @@ function timeAgo(iso: string): string {
 
 export function MultisigView() {
   const { user } = useAuth();
+  const isDemoMode = isDemoModeSession(user?.id);
   const selfWallet = user?.walletAddress || user?.linkedVaults?.stellar || "";
-  const [proposals, setProposals] = useState<MultisigProposal[]>(SEED_PROPOSALS);
-  const [liveSync, setLiveSync] = useState(true);
+  const [proposals, setProposals] = useState<MultisigProposal[]>(() =>
+    getInitialMultisigProposals(isDemoMode)
+  );
+  const [liveSync, setLiveSync] = useState(isDemoMode);
+
+  useEffect(() => {
+    setProposals(getInitialMultisigProposals(isDemoMode));
+    setLiveSync(isDemoMode);
+  }, [isDemoMode]);
   const [signingId, setSigningId] = useState<string | null>(null);
   const [broadcastingId, setBroadcastingId] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -330,7 +339,16 @@ export function MultisigView() {
 
       {/* Proposal cards */}
       <div className="space-y-4">
-        {proposals.map((proposal) => {
+        {proposals.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-black/15 bg-white p-10 text-center">
+            <UsersRound size={28} className="mx-auto mb-3 text-neutral-400" />
+            <h3 className="text-base font-semibold text-black">No multisig proposals yet</h3>
+            <p className="text-sm text-neutral-600 mt-1 max-w-md mx-auto">
+              Create your first proposal from the Payroll tab (Multi-Sig Disbursement) or submit a treasury/plan update to collect co-signer approvals here.
+            </p>
+          </div>
+        ) : (
+        proposals.map((proposal) => {
           const approvals = approvedSigners(proposal).length;
           const thresholdMet = isThresholdMet(proposal);
           const KindIcon = KIND_META[proposal.kind].icon;
@@ -547,7 +565,8 @@ export function MultisigView() {
               </div>
             </div>
           );
-        })}
+        })
+        )}
       </div>
     </div>
   );

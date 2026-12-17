@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { MerchantUser } from "@/lib/auth-context";
+import { submitChurnSurvey } from "@/lib/api";
+import { isDemoModeSession } from "@/lib/demo-mode";
 
 interface VaultModalProps {
   isOpen: boolean;
@@ -92,8 +94,16 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
   // Accept Retention Discount (50% off next 2 months)
   const handleAcceptDiscount = () => {
     setDiscountAccepted(true);
-    // Record retention offer acceptance & survey response
-    if (typeof window !== "undefined") {
+    const demoMode = isDemoModeSession(user?.id);
+    if (!demoMode && user?.id) {
+      void submitChurnSurvey({
+        merchant_id: user.id,
+        subscriber_wallet: user.walletAddress || user.linkedVaults?.stellar || "unknown",
+        reason: selectedReason,
+        comment: feedbackNotes || null,
+        retention_accepted: true,
+      }).catch(() => {});
+    } else if (typeof window !== "undefined") {
       try {
         const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
         stored.push({
@@ -122,8 +132,16 @@ export function VaultModal({ isOpen, onClose, user, onUpdateVault }: VaultModalP
       const simulatedTxHash = "c9a4b3d8" + Math.random().toString(16).slice(2, 10) + "7e1f402";
       setCancelTxHash(simulatedTxHash);
 
-      // Record survey in aggregated churn metrics
-      if (typeof window !== "undefined") {
+      const demoMode = isDemoModeSession(user?.id);
+      if (!demoMode && user?.id) {
+        void submitChurnSurvey({
+          merchant_id: user.id,
+          subscriber_wallet: user.walletAddress || user.linkedVaults?.stellar || "unknown",
+          reason: selectedReason,
+          comment: feedbackNotes || null,
+          retention_accepted: false,
+        }).catch(() => {});
+      } else if (typeof window !== "undefined") {
         try {
           const stored = JSON.parse(localStorage.getItem("orbit_churn_survey_responses") || "[]");
           stored.push({
