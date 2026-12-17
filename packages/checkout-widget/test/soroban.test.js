@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { afterEach } from 'node:test';
-import { Account, Keypair, Networks, StrKey } from '@stellar/stellar-sdk';
-import { PendingTransactionError, buildAtomicPlanTransaction, pollTransaction, preflightPlan, signAndSubmit, submitSponsoredTransaction } from '../src/soroban.js';
+import { Account, Keypair, Networks, StrKey, nativeToScVal, rpc } from '@stellar/stellar-sdk';
+import { PendingTransactionError, authorizePlan, buildAtomicPlanTransaction, pollTransaction, preflightPlan, signAndSubmit, submitSponsoredTransaction } from '../src/soroban.js';
 
 const keypair = Keypair.random();
 const address = keypair.publicKey();
@@ -51,4 +51,32 @@ test('uses the sponsor and falls back to direct submission when it refuses', asy
 
 test('preflight requires contract configuration', async () => {
   await assert.rejects(preflightPlan({}), /contract configuration/);
+});
+
+test('preflights the real XLM balance, then submits approval and vault with consecutive sequences', async (t) => {
+  let sequence = 10n;
+  let xlm = 100_000_000n;
+  const sent = [];
+  const stubs = {
+    getAccount: async () => new Account(address, String(sequence)), // like the RPC client, carries no balance
+    getAccountEntry: async () => ({ balance: xlm }),
+    getLatestLedger: async () => ({ sequence: 1000 }),
+    simulateTransaction: async () => ({ minResourceFee: '100', result: { retval: nativeToScVal(1000n, { type: 'i128' }) } }),
+    prepareTransaction: async (tx) => tx,
+    sendTransaction: async (tx) => {
+      sent.push(BigInt(tx.sequence));
+      sequence += 1n;
+      return { status: BigInt(tx.sequence) === sequence ? 'SUCCESS' : 'ERROR', hash: `h${sent.length}` };
+    },
+  };
+  for (const [name, stub] of Object.entries(stubs)) t.mock.method(rpc.Server.prototype, name, stub);
+  const authorize = () => authorizePlan({
+    wallet, address, merchantAddress: Keypair.random().publicKey(), amount: 100, intervalSeconds: 86400,
+    orbitContractId: StrKey.encodeContract(Buffer.alloc(32, 1)), tokenContractId: StrKey.encodeContract(Buffer.alloc(32, 2)),
+    rpcUrl: 'https://rpc.test', networkPassphrase,
+  });
+  assert.deepEqual(await authorize(), { approvalHash: 'h1', vaultHash: 'h2' });
+  assert.deepEqual(sent, [11n, 12n]);
+  xlm = 0n;
+  await assert.rejects(authorize(), /Insufficient XLM/);
 });
