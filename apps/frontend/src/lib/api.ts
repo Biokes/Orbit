@@ -735,3 +735,52 @@ export async function deletePayrollContact(id: string): Promise<void> {
   });
   await handleResponse<{ deleted?: boolean }>(res, "Failed to delete payroll contact");
 }
+
+export async function fetchSettledDisbursements(
+  year: number
+): Promise<Array<{ id: string; contractorAddress: string; amountUsdc: number; settledAt: string }>> {
+  const url = new URL("/api/payroll/disbursements", ORBIT_API_URL);
+  url.searchParams.set("year", String(year));
+  const res = await fetch(url.toString(), {
+    headers: merchantRequestHeaders(),
+  });
+  const data = await handleResponse<{
+    disbursements?: Array<{
+      id: string;
+      contractorAddress: string;
+      amountUsdc: number;
+      settledAt: string;
+    }>;
+  }>(res, "Failed to load settled disbursements");
+  return data.disbursements ?? [];
+}
+
+export async function fetchPayrollProposal<T = Record<string, unknown>>(
+  id: string
+): Promise<T | null> {
+  const url = new URL(`/api/payroll/proposals/${encodeURIComponent(id)}`, ORBIT_API_URL);
+  const res = await fetch(url.toString(), {
+    headers: merchantRequestHeaders(),
+  });
+  if (res.status === 404) {
+    return null;
+  }
+  const data = await handleResponse<{ proposal?: T }>(res, "Failed to load payroll proposal");
+  return (data.proposal ?? (data as unknown as T)) || null;
+}
+
+export async function submitVaultLifecycleAction(
+  action: "pause" | "resume" | "cancel",
+  payload: { walletAddress: string; merchantId?: string }
+): Promise<{ txHash?: string; status: string }> {
+  const url = new URL(`/api/vaults/${action}`, ORBIT_API_URL);
+  const res = await fetch(url.toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return handleResponse<{ txHash?: string; status: string }>(
+    res,
+    `Failed to ${action} vault`
+  );
+}
