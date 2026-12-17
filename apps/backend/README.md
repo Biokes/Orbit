@@ -931,14 +931,14 @@ surface, generated from the canonical ABI at
 
 ```bash
 cd apps/backend
-npm run inspect-contract        # optional: verify ABI against a compiled WASM
+npm run inspect-contract        # rebuild the ABI from the compiled contract WASM
 npm run generate:contract-sdk   # rewrite packages/contract-sdk/src/generated
 ```
 
-`inspect-contract` uses the `stellar` CLI to compare the ABI with the exported
-WASM functions when a compiled contract is present, and falls back to the
-checked-in ABI with a warning otherwise (so generation works without a Rust
-toolchain). `generate:contract-sdk` emits the typed `OrbitContractClient`, the
+`inspect-contract` reads the interface spec embedded in the WASM and fails if the
+contract has not been built. `generate:contract-sdk` alone works from the
+checked-in ABI, without a Rust toolchain. Contract CI runs both and fails if the
+committed files are out of date. `generate:contract-sdk` emits the typed `OrbitContractClient`, the
 `*Input` interfaces and the ScVal codecs, and mirrors the ABI into the package.
 Commit the regenerated file with any ABI change. See
 [`packages/contract-sdk/README.md`](../../packages/contract-sdk/README.md) for
