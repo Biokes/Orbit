@@ -1,3 +1,4 @@
+const { sendServerError } = require('./server-error');
 const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
@@ -111,12 +112,53 @@ const {
 } = require('./recurring-pulls');
 
 const app = express();
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('X-Download-Options', 'noopen');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    next();
+});
 const feeEstimator = createFeeEstimator({ horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org' });
 let defaultUsageBuffer;
 const getUsageBuffer = () => app.locals.usageBuffer || (defaultUsageBuffer ??= createUsageBufferFromEnv());
 // Set when running behind a reverse proxy so req.ip (used for rate limiting) is the client's address
 if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
-app.use(cors());
+const allowedCorsOrigins = new Set(
+    (process.env.CORS_ALLOWED_ORIGINS || process.env.FRONTEND_URL || '')
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter(Boolean)
+);
+const WIDGET_PUBLIC_PATH_PREFIXES = [
+    '/plans/',
+    '/rates',
+    '/api/rates',
+    '/subscriptions',
+    '/api/relayer/sponsor',
+    '/relay/sponsor-transaction',
+    '/api/payment-links',
+    '/api/coupons/validate',
+    '/health',
+];
+app.use((req, res, next) => {
+    const isWidgetPublicRoute = WIDGET_PUBLIC_PATH_PREFIXES.some((prefix) => req.path.startsWith(prefix));
+    const corsOptions = isWidgetPublicRoute
+        ? { origin: '*' }
+        : {
+              origin(origin, callback) {
+                  if (!origin || allowedCorsOrigins.has(origin)) {
+                      return callback(null, true);
+                  }
+                  return callback(null, false);
+              },
+          };
+    return cors(corsOptions)(req, res, next);
+});
 
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60 * 1000;
 // Shared by every limiter and the reputation scorer: Redis (with an in-memory
@@ -514,7 +556,7 @@ app.get('/plans', authenticateMerchant, async (req, res) => {
         res.status(200).json({ plans: data || [] });
     } catch (err) {
         console.error("Error listing plans:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -545,7 +587,7 @@ app.get('/plans/:id', async (req, res) => {
         res.status(200).json({ plan: data });
     } catch (err) {
         console.error("Error fetching plan:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -578,7 +620,7 @@ app.get('/subscribers', authenticateMerchant, async (req, res) => {
         res.status(200).json({ subscribers: data });
     } catch (err) {
         console.error("Error fetching subscribers:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -596,7 +638,7 @@ app.get('/rates', async (req, res) => {
         res.status(200).json(rates);
     } catch (err) {
         console.error("Error fetching exchange rates:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -614,7 +656,7 @@ app.get('/api/rates', async (req, res) => {
         res.status(200).json(payload);
     } catch (err) {
         console.error("Error fetching Stellar asset rates:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -976,7 +1018,7 @@ app.post('/trigger-pull', authenticateMerchant, verifyRequestSignature, async (r
     } catch (err) {
         console.error("Error preparing pull:", err);
         if (ownedSubscriptionId) await recordPullFailure(getSupabase(), ownedSubscriptionId, err.message).catch(console.error);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1073,7 +1115,7 @@ app.post('/submit-pull', authenticateMerchant, verifyRequestSignature, async (re
         sendResult(res, result);
     } catch (err) {
         console.error("Error submitting pull:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1127,7 +1169,7 @@ app.post('/relay/prepare-pull', authenticateMerchant, relayRateLimit, async (req
         });
     } catch (err) {
         console.error("Error preparing sponsored pull:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1211,7 +1253,7 @@ app.post('/relay/submit-pull', authenticateMerchant, relayRateLimit, async (req,
         sendResult(res, result);
     } catch (err) {
         console.error("Error relaying pull:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1226,7 +1268,7 @@ app.get('/relay/budget', authenticateMerchant, async (req, res) => {
         console.error("Error fetching relayer budget:", err);
         console.error("Error submitting pull:", err);
         if (ownedSubscriptionId) await recordPullFailure(getSupabase(), ownedSubscriptionId, err.message).catch(console.error);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1493,7 +1535,7 @@ app.post('/api-keys', authenticateMerchant, async (req, res) => {
         });
     } catch (err) {
         console.error("Error creating API key:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1512,7 +1554,7 @@ app.get('/api-keys', authenticateMerchant, async (req, res) => {
         res.status(200).json({ api_keys: data });
     } catch (err) {
         console.error("Error listing API keys:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1552,7 +1594,7 @@ app.delete('/api-keys/:id', authenticateMerchant, async (req, res) => {
         res.status(200).json({ message: "API key revoked", api_key: data });
     } catch (err) {
         console.error("Error revoking API key:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1595,7 +1637,7 @@ app.get('/audit-logs', authenticateMerchant, async (req, res) => {
         });
     } catch (err) {
         console.error("Error fetching audit logs:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1620,7 +1662,7 @@ app.post('/dunning/process', authenticateMerchant, async (req, res) => {
         res.status(200).json(result);
     } catch (err) {
         console.error("Error processing dunning retries:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1648,7 +1690,7 @@ app.post('/subscriptions/:id/recovery-link', authenticateMerchant, async (req, r
         const recovery = generateRecoveryLink(id, { planId: sub.plan_id });
         res.status(200).json(recovery);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1729,7 +1771,7 @@ app.post('/subscriptions/:id/cancel', authenticateMerchant, async (req, res) => 
         res.status(200).json({ message: "Subscription cancelled successfully", subscription: updated });
     } catch (err) {
         console.error("Error cancelling subscription:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1794,7 +1836,7 @@ app.post('/subscriptions/:id/refund', authenticateMerchant, async (req, res) => 
         });
     } catch (err) {
         console.error("Error processing refund:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1893,7 +1935,7 @@ app.get('/subscriptions/:id/timeline', authenticateMerchant, async (req, res) =>
         res.status(200).json({ timeline, subscription: sub });
     } catch (err) {
         console.error("Error fetching timeline:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1929,7 +1971,7 @@ app.get('/webhooks', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ webhooks: data || [] });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -1976,7 +2018,7 @@ app.post('/webhooks', authenticateMerchant, async (req, res) => {
         res.status(201).json({ message: "Webhook created successfully", webhook: data });
     } catch (err) {
         console.error("Error creating webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2024,7 +2066,7 @@ app.put('/webhooks/:id', authenticateMerchant, async (req, res) => {
         res.status(200).json({ message: "Webhook updated successfully", webhook: updated });
     } catch (err) {
         console.error("Error updating webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2059,7 +2101,7 @@ app.delete('/webhooks/:id', authenticateMerchant, async (req, res) => {
         res.status(200).json({ message: "Webhook deleted successfully" });
     } catch (err) {
         console.error("Error deleting webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2092,7 +2134,7 @@ app.get('/webhooks/deliveries', authenticateMerchant, async (req, res) => {
             offset: Number(offset),
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2117,7 +2159,7 @@ app.post('/webhooks/deliveries/:id/resend', authenticateMerchant, async (req, re
         res.status(200).json({ message: "Webhook redelivered successfully", delivery: updated });
     } catch (err) {
         console.error("Error resending webhook delivery:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2148,7 +2190,7 @@ app.get('/webhooks/dead-letters', authenticateMerchant, async (req, res) => {
             offset: Number(offset),
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2174,7 +2216,7 @@ app.post('/webhooks/dead-letters/:id/replay', authenticateMerchant, async (req, 
     } catch (err) {
         if (err.status) return res.status(err.status).json({ error: err.message });
         console.error("Error replaying webhook dead letter:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2213,7 +2255,7 @@ app.post('/webhooks/test', authenticateMerchant, async (req, res) => {
         });
     } catch (err) {
         console.error("Error sending test webhook:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2256,7 +2298,7 @@ app.post('/webhooks/:id/rotate-secret', authenticateMerchant, async (req, res) =
         res.json({ webhook: data, signing_secret: secret });
     } catch (err) {
         console.error("Error rotating webhook secret:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2363,7 +2405,7 @@ app.post('/webhooks/:id/backfill', authenticateMerchant, async (req, res) => {
             return res.status(404).json({ error: "Webhook not found" });
         }
         console.error("Error executing webhook backfill:", err);
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2451,7 +2493,7 @@ app.get('/merchant/profile', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ merchant: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2484,7 +2526,7 @@ app.patch('/merchant/profile', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ merchant: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2688,7 +2730,7 @@ app.get('/payroll/streams', authenticateMerchant, async (req, res) => {
         .eq('merchant_id', req.merchant.id)
         .eq('active', true)
         .order('start_time', { ascending: false });
-    if (error) return res.status(500).json({ error: error.message });
+    if (error) return sendServerError(res, error);
     const streams = (data || []).map((row) => ({
         id: row.id,
         recipientLabel: row.recipient_label || row.recipient_address,
@@ -2747,7 +2789,7 @@ app.post('/payroll/streams/claim', authenticateMerchant, async (req, res) => {
         if (result.status !== 'SUCCESS') return res.status(502).json({ error: 'Transaction failed', result });
         res.json({ tx_hash: result.hash, status: result.status });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2776,7 +2818,7 @@ app.get('/payroll/contacts', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ contacts: data || [] });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2800,7 +2842,7 @@ app.post('/payroll/contacts', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(201).json({ contact: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2823,7 +2865,7 @@ app.delete('/payroll/contacts/:id', authenticateMerchant, async (req, res) => {
         if (!data) return res.status(404).json({ error: 'Contact not found' });
         res.status(200).json({ deleted: true, id });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2863,7 +2905,7 @@ app.post('/churn-surveys', async (req, res) => {
         if (error) throw error;
         res.status(201).json({ response: data });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
@@ -2879,7 +2921,7 @@ app.get('/churn-surveys', authenticateMerchant, async (req, res) => {
         if (error) throw error;
         res.status(200).json({ responses: data || [] });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        sendServerError(res, err);
     }
 });
 
