@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run && node --test test/webhook-ssl-monitor.test.js",
     "test:fuzz": "vitest run test/contract-fuzz.test.js",
     "create-api-key": "node scripts/create-api-key.js",
     "inspect-contract": "node scripts/inspect-contract.js",
