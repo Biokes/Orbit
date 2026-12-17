@@ -81,6 +81,10 @@ pub enum OrbitContractError {
     /// #363: revenue split list is empty, too long, has a zero share or a
     /// duplicate recipient.
     InvalidRevenueSplit = 320,
+    /// #425: address is not a registered shareholder in the revenue pool.
+    NotAShareholder = 321,
+    /// #425: basket vault token and amount vectors do not match.
+    InvalidBasketVault = 322,
 }
 
 /// Sentinel `pull_sequence` for a vault that has never settled a pull.
@@ -1626,13 +1630,13 @@ fn save_milestone_escrow(env: &Env, escrow: &MilestoneEscrow) {
     );
 }
 
-fn shareholder_weight(state: &RevenuePoolState, shareholder: &Address) -> u32 {
+fn shareholder_weight(env: &Env, state: &RevenuePoolState, shareholder: &Address) -> u32 {
     for entry in state.pool.shareholders.iter() {
         if entry.0 == *shareholder {
             return entry.1;
         }
     }
-    panic!("Address is not a shareholder")
+    panic_with_error!(env, OrbitContractError::NotAShareholder)
 }
 
 fn clear_recovery_state(env: &Env, user: &Address, merchant: &Address) {
@@ -1997,7 +2001,7 @@ impl OrbitContract {
             .persistent()
             .get(&pool_key)
             .expect("Revenue pool does not exist");
-        let weight = i128::from(shareholder_weight(&state, &shareholder));
+        let weight = i128::from(shareholder_weight(&env, &state, &shareholder));
         let gross_entitlement = weight
             .checked_mul(state.acc_per_share)
             .expect("Dividend entitlement overflow")
@@ -5880,10 +5884,20 @@ impl OrbitContract {
             );
         }
 
+        if data.tokens.len() != data.amounts_per_interval.len() {
+            panic_with_error!(&env, OrbitContractError::InvalidBasketVault);
+        }
+
         let contract = env.current_contract_address();
         for i in 0..data.tokens.len() {
-            let token = data.tokens.get(i).unwrap();
-            let amount = data.amounts_per_interval.get(i).unwrap();
+            let token = data
+                .tokens
+                .get(i)
+                .unwrap_or_else(|| panic_with_error!(&env, OrbitContractError::InvalidBasketVault));
+            let amount = data
+                .amounts_per_interval
+                .get(i)
+                .unwrap_or_else(|| panic_with_error!(&env, OrbitContractError::InvalidBasketVault));
             token::Client::new(&env, &token).transfer_from(&contract, &user, &merchant, &amount);
         }
 
