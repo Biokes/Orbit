@@ -110,6 +110,9 @@ const {
     createRecurringPullWorker,
     startRecurringPullWorker,
 } = require('./recurring-pulls');
+const { registerGiftPassRoutes } = require('./gift-passes');
+const { registerMerchantNotificationRoutes } = require('./merchant-notifications');
+const { registerChurnSurveyRoutes } = require('./churn-survey');
 
 const app = express();
 app.disable('x-powered-by');
@@ -243,6 +246,10 @@ const verifyRequestSignature = requireRequestSignature({
 });
 registerAnalyticsRoutes(app, getSupabase);
 registerPaymentLinkRoutes(app, getSupabase, authenticateMerchant);
+// Gift passes, notifications, and churn survey routes (#445, #446, #447)
+registerGiftPassRoutes(app, getSupabase);
+registerMerchantNotificationRoutes(app, getSupabase);
+registerChurnSurveyRoutes(app, getSupabase);
 // Testnet Friendbot + USDC trustline bootstrap for local development (#232);
 // not registered at all when NODE_ENV=production
 registerDevFundingRoutes(app, {
