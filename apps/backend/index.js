@@ -127,7 +127,37 @@ let defaultUsageBuffer;
 const getUsageBuffer = () => app.locals.usageBuffer || (defaultUsageBuffer ??= createUsageBufferFromEnv());
 // Set when running behind a reverse proxy so req.ip (used for rate limiting) is the client's address
 if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
-app.use(cors());
+const allowedCorsOrigins = new Set(
+    (process.env.CORS_ALLOWED_ORIGINS || process.env.FRONTEND_URL || '')
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter(Boolean)
+);
+const WIDGET_PUBLIC_PATH_PREFIXES = [
+    '/plans/',
+    '/rates',
+    '/api/rates',
+    '/subscriptions',
+    '/api/relayer/sponsor',
+    '/relay/sponsor-transaction',
+    '/api/payment-links',
+    '/api/coupons/validate',
+    '/health',
+];
+app.use((req, res, next) => {
+    const isWidgetPublicRoute = WIDGET_PUBLIC_PATH_PREFIXES.some((prefix) => req.path.startsWith(prefix));
+    const corsOptions = isWidgetPublicRoute
+        ? { origin: '*' }
+        : {
+              origin(origin, callback) {
+                  if (!origin || allowedCorsOrigins.has(origin)) {
+                      return callback(null, true);
+                  }
+                  return callback(null, false);
+              },
+          };
+    return cors(corsOptions)(req, res, next);
+});
 
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS) || 60 * 1000;
 // Shared by every limiter and the reputation scorer: Redis (with an in-memory
