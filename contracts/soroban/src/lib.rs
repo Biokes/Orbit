@@ -1291,9 +1291,7 @@ fn save_vault(env: &Env, key: &VaultKey, vault: &VaultData) {
     let schema_key = vault_schema_key(key);
     env.storage().persistent().set(&schema_key, &true);
     let billing_schema_key = vault_billing_schema_key(key);
-    env.storage()
-        .persistent()
-        .set(&billing_schema_key, &true);
+    env.storage().persistent().set(&billing_schema_key, &true);
     let (threshold, extend_to) = calculate_ttl_params(vault.interval_seconds);
     env.storage()
         .persistent()
@@ -1659,11 +1657,9 @@ fn remove_vault(env: &Env, user: &Address, merchant: &Address) {
 
     if has_fixed {
         let vault = load_vault(env, &key).expect("Vault missing");
-        let commitment_end = u64::from(vault.created_ledger)
-            .saturating_add(vault.min_commitment_ledgers);
-        if u64::from(env.ledger().sequence()) < commitment_end
-            && vault.early_cancellation_fee > 0
-        {
+        let commitment_end =
+            u64::from(vault.created_ledger).saturating_add(vault.min_commitment_ledgers);
+        if u64::from(env.ledger().sequence()) < commitment_end && vault.early_cancellation_fee > 0 {
             token::Client::new(env, &vault.token).transfer_from(
                 &env.current_contract_address(),
                 user,
@@ -3160,7 +3156,10 @@ impl OrbitContract {
         let is_cancelled = vault.payment_status == PAYMENT_CANCELLED;
         let seq = env.ledger().sequence();
         let is_expired_and_exhausted = if vault.expiration_ledger != UNLIMITED_EXPIRATION_LEDGER
-            && seq > vault.expiration_ledger.saturating_add(PRUNE_EXPIRATION_THRESHOLD_LEDGERS)
+            && seq
+                > vault
+                    .expiration_ledger
+                    .saturating_add(PRUNE_EXPIRATION_THRESHOLD_LEDGERS)
         {
             let zero_cap = vault.lifetime_cap_amount != UNLIMITED_LIFETIME_CAP
                 && vault.total_pulled_amount >= vault.lifetime_cap_amount;
@@ -3207,18 +3206,17 @@ impl OrbitContract {
     ) {
         user.require_auth();
         merchant.require_auth();
-        assert!(early_cancellation_fee >= 0, "Cancellation fee cannot be negative");
+        assert!(
+            early_cancellation_fee >= 0,
+            "Cancellation fee cannot be negative"
+        );
         let key = vault_key(&user, &merchant);
         let mut vault = load_vault(&env, &key).expect("Vault does not exist");
         vault.min_commitment_ledgers = min_commitment_ledgers;
         vault.early_cancellation_fee = early_cancellation_fee;
         save_vault(&env, &key, &vault);
         env.events().publish(
-            (
-                Symbol::new(&env, "cancel_terms_set"),
-                user,
-                merchant,
-            ),
+            (Symbol::new(&env, "cancel_terms_set"), user, merchant),
             (min_commitment_ledgers, early_cancellation_fee),
         );
     }
@@ -3235,7 +3233,10 @@ impl OrbitContract {
         let mut previous_cycle = 0u32;
         let mut previous_discount = 0u32;
         for tier in tiers.iter() {
-            assert!(tier.cycle_count > previous_cycle, "Loyalty cycle thresholds must increase");
+            assert!(
+                tier.cycle_count > previous_cycle,
+                "Loyalty cycle thresholds must increase"
+            );
             assert!(
                 tier.discount_bps > 0 && tier.discount_bps < BPS_DENOMINATOR as u32,
                 "Loyalty discount must be between 1 and 9999 basis points"
@@ -3252,11 +3253,7 @@ impl OrbitContract {
         vault.loyalty_discount_schedule = tiers.clone();
         save_vault(&env, &key, &vault);
         env.events().publish(
-            (
-                Symbol::new(&env, "loyalty_schedule_set"),
-                user,
-                merchant,
-            ),
+            (Symbol::new(&env, "loyalty_schedule_set"), user, merchant),
             tiers.len(),
         );
     }
@@ -3269,9 +3266,7 @@ impl OrbitContract {
         };
         assert!(env.storage().persistent().has(&key), "Vault does not exist");
         env.storage().persistent().remove(&key);
-        env.storage()
-            .persistent()
-            .remove(&vault_schema_key(&key));
+        env.storage().persistent().remove(&vault_schema_key(&key));
         env.storage()
             .persistent()
             .remove(&vault_billing_schema_key(&key));
@@ -4557,10 +4552,7 @@ impl OrbitContract {
                 proposal.approvers.contains(&sig.signer),
                 "signer not authorized"
             );
-            assert!(
-                !verified_signers.contains(&sig.signer),
-                "duplicate signer"
-            );
+            assert!(!verified_signers.contains(&sig.signer), "duplicate signer");
             verify_meta_signature(&env, &sig.signer, &digest, &sig.signature);
             verified_signers.push_back(sig.signer);
         }
@@ -6720,7 +6712,7 @@ impl OrbitContract {
         // Custody bond from claimant to contract
         token::Client::new(&env, &escrow.token).transfer(
             &caller,
-            &env.current_contract_address(),
+            env.current_contract_address(),
             &bond_amount,
         );
 
@@ -6780,23 +6772,19 @@ impl OrbitContract {
         let token_client = token::Client::new(&env, &escrow.token);
 
         if employer_split > 0 {
-            token_client.transfer(
-                &contract,
-                &escrow.employer,
-                &employer_split,
-            );
+            token_client.transfer(&contract, &escrow.employer, &employer_split);
         }
         if contractor_split > 0 {
-            token_client.transfer(
-                &contract,
-                &escrow.contractor,
-                &contractor_split,
-            );
+            token_client.transfer(&contract, &escrow.contractor, &contractor_split);
         }
 
         // Adjudicate dispute bond if one was staked (#373)
         let bond_key = DataKey::MilestoneDisputeBond(escrow_id);
-        if let Some(bond) = env.storage().persistent().get::<_, DisputeBondRecord>(&bond_key) {
+        if let Some(bond) = env
+            .storage()
+            .persistent()
+            .get::<_, DisputeBondRecord>(&bond_key)
+        {
             env.storage().persistent().remove(&bond_key);
             if frivolous {
                 // Forfeit bond to counterparty (respondent)
@@ -6811,7 +6799,11 @@ impl OrbitContract {
                 token_client.transfer(&contract, &bond.claimant, &bond.amount);
             }
             env.events().publish(
-                (Symbol::new(&env, "dispute_bond_settled"), escrow_id, bond.claimant),
+                (
+                    Symbol::new(&env, "dispute_bond_settled"),
+                    escrow_id,
+                    bond.claimant,
+                ),
                 (bond.amount, frivolous),
             );
         }
@@ -7172,10 +7164,7 @@ pub fn batch_disburse_multisig_digest(
 /// Unlike the single-vault digest it binds the signature specifically to the
 /// batch entrypoint. It also binds the contract and network to prevent replay
 /// on a different deployment or network. The signature itself is excluded.
-pub fn delegated_batch_vault_digest(
-    env: &Env,
-    authorization: &DelegatedVaultAuth,
-) -> BytesN<32> {
+pub fn delegated_batch_vault_digest(env: &Env, authorization: &DelegatedVaultAuth) -> BytesN<32> {
     use soroban_sdk::xdr::ToXdr;
     let mut data = env.current_contract_address().to_xdr(env);
     data.append(&Bytes::from_array(
@@ -7423,9 +7412,9 @@ mod test_batch_pause;
 #[cfg(test)]
 mod test_upgrade;
 
+mod test_issues_223_226;
 #[cfg(test)]
 mod test_revenue_splits_batch;
-mod test_issues_223_226;
 
 #[cfg(test)]
 mod test_batch_cancel;

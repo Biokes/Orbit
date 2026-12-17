@@ -1,5 +1,9 @@
-const { describe, it } = require('node:test');
-const assert = require('assert');
+import { describe, it } from 'vitest';
+import assert from 'node:assert';
+import { createRequire } from 'node:module';
+
+// The gauges live in one CommonJS instance shared with the monitor
+const require = createRequire(import.meta.url);
 const {
   inspectEndpointCertificate,
   calculateDaysRemaining,
