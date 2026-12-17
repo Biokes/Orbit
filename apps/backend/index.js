@@ -49,6 +49,8 @@ const { registerFailureRecoveryRoutes } = require('./failure-recovery');
 const { registerAnalyticsRoutes } = require('./analytics');
 const { registerCouponRoutes, normalizeCode } = require('./coupons');
 const { registerGraphql } = require('./graphql');
+const { registerMultisigRoutes } = require('./multisig');
+const { registerPayrollBatchRoutes } = require('./payroll-batches');
 const { createSubscriptionEventBus } = require('./subscription-stream');
 const { registerHandoverRoutes } = require('./handover-sessions');
 const { configuredIndexer, registerIndexerRoutes } = require('./ledger-indexer');
@@ -2476,6 +2478,8 @@ registerHandoverRoutes(app, getSupabase, {
 });
 app.locals.paymentEventBus = createSubscriptionEventBus();
 app.locals.graphqlServer = registerGraphql(app, getSupabase, authenticateMerchant);
+registerMultisigRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
+registerPayrollBatchRoutes(app, getSupabase, authenticateMerchant, getSorobanServer);
 
 const { validateBrandPatch, BRAND_FIELDS } = require('./brand-profile'); // #350
 const BRAND_SELECT = BRAND_FIELDS.join(', ');
