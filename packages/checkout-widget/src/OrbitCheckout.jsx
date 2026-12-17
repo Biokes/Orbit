@@ -108,6 +108,7 @@ import {
   prioritizeWalletChoices,
 } from "./walletDetection";
 import { parseReferralCode } from "./referral"; // #351
+import { proveWallet } from "./walletProof"; // #411
 import { initWalletAccountWatcher, promptWalletAccountSwitch } from "./accountSwitcher"; // #352
 import { DEFAULT_SANDBOX_SETTINGS, SANDBOX_PUBLIC_KEY, dispatchSandboxSubscription } from "./sandbox.js"; // #355
 import { SandboxToolbar } from "./SandboxToolbar.jsx"; // #355
@@ -1569,6 +1570,16 @@ customClasses = {},
       }
       // #299: with a promo, the vault and allowance follow the discounted schedule
       const authTerms = promoAuthorization(planToUse, appliedCoupon);
+      // #411: signed before any payment, so declining it costs the customer nothing
+      const requestProof = () =>
+        proveWallet({
+          apiUrl,
+          wallet: activeWallet,
+          address,
+          planId: plan.id || planId,
+          networkPassphrase,
+        });
+      const walletProof = await requestProof();
       setConfirming(true);
       setConfirmingSeconds(60);
 
@@ -1687,17 +1698,22 @@ customClasses = {},
         ...(activeReferralCode ? { referral_code: activeReferralCode, referralCode: activeReferralCode } : {}),
       };
 
-      const response = await fetch(`${apiUrl}/subscriptions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          plan_id: plan.id || planId,
-          customer_wallet_address: address,
-          metadata: finalMetadata,
-          coupon_code: appliedCoupon?.code,
-          referral_code: activeReferralCode || undefined,
-        }),
-      });
+      const recordSubscription = (wallet_proof) =>
+        fetch(`${apiUrl}/subscriptions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            plan_id: plan.id || planId,
+            customer_wallet_address: address,
+            metadata: finalMetadata,
+            coupon_code: appliedCoupon?.code,
+            referral_code: activeReferralCode || undefined,
+            wallet_proof,
+          }),
+        });
+      let response = await recordSubscription(walletProof);
+      // The proof can expire during a slow on-chain handshake; the vault already exists, so sign again
+      if (response.status === 401) response = await recordSubscription(await requestProof());
 
       if (!response.ok)
         throw new Error(
