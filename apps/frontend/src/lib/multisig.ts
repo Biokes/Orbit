@@ -132,6 +132,10 @@ export function avatarClass(walletAddress: string): string {
   return AVATAR_PALETTE[hashString(walletAddress) % AVATAR_PALETTE.length];
 }
 
+export function getInitialMultisigProposals(isDemo: boolean): MultisigProposal[] {
+  return isDemo ? SEED_PROPOSALS : [];
+}
+
 export function initials(name: string): string {
   return name
     .split(/\s+/)
