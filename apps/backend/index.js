@@ -7,6 +7,7 @@ const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } 
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
 const { API_KEY_ENVIRONMENTS, issueApiKey, requireApiKey } = require('./apiKeys');
 const {
+    createFailureLimiter,
     createRateLimiter,
     createStoreFromEnv,
     apiKeyTierLimit,
@@ -345,12 +346,35 @@ const apiKeyParamsSchema = z.object({
     id: z.string().uuid("id parameter must be a valid UUID"),
 });
 
+// Checkout creates subscriptions without an API key, so it is throttled per client IP (#411).
+// req.ip, not X-Forwarded-For: a caller could rotate that header to escape the limit.
+const subscriptionRateLimit = createRateLimiter({
+    name: 'subscribe',
+    store: rateLimitStore,
+    windowMs: Number(process.env.SUBSCRIPTION_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.SUBSCRIPTION_RATE_LIMIT_MAX) || 20,
+    keyGenerator: (req) => req.ip,
+    message: "Subscription rate limit exceeded, please retry later",
+});
+app.locals.rateLimiters.subscription = subscriptionRateLimit;
+
+// Failed coupon lookups have their own, stricter allowance so codes cannot be guessed (#411)
+const couponFailureLimit = createFailureLimiter({
+    name: 'coupon-failure',
+    store: rateLimitStore,
+    windowMs: Number(process.env.COUPON_FAILURE_WINDOW_MS) || 15 * 60 * 1000,
+    limit: Number(process.env.COUPON_FAILURE_MAX) || 10,
+    message: "Too many invalid coupon codes, please retry later",
+});
+
 registerPlanRoutes(app, { getPrimarySupabase, getReadSupabase, dbManager, authenticateMerchant, verifyRequestSignature });
 registerSubscriptionRoutes(app, {
     getSupabase,
     getPrimarySupabase,
     dbManager,
     authenticateMerchant,
+    subscriptionRateLimit,
+    couponFailureLimit,
     // Registered further down; only needed once a request arrives
     getCredentialService: () => credentialService,
 });
@@ -1497,7 +1521,7 @@ setDeliveryObserver(createDeliveryAlertObserver(getSupabase, { throttleStore: ra
 setEndpointAlertNotifier(createEndpointAlertNotifier(getSupabase, { throttleStore: rateLimitStore }));
 registerCustomerPortalRoutes(app, getSupabase, getSorobanServer);
 registerFailureRecoveryRoutes(app, getSupabase, authenticateMerchant);
-registerCouponRoutes(app, getSupabase, authenticateMerchant);
+registerCouponRoutes(app, getSupabase, authenticateMerchant, couponFailureLimit);
 registerBillingResolutionRoutes(app, getSupabase, authenticateMerchant, loadPullContext, getSorobanServer);
 registerPayoutSplitRoutes(app, getSupabase, authenticateMerchant, {
     resolveDispatcher: () => getPayoutSplitDispatcher(),

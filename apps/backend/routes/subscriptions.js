@@ -5,6 +5,7 @@ const { normalizeCode } = require('../coupons');
 const { isFiatCurrency, quoteUsdcAmount } = require('../oracle');
 const { dispatchWebhookEvent } = require('../webhooks');
 const { generateRecoveryLink } = require('../dunning');
+const { issueChallenge, consumeProof } = require('../wallet-proof');
 const {
     stellarAddressSchema,
     optionalMerchantIdSchema,
@@ -27,7 +28,17 @@ const createSubscriptionSchema = z.object({
     coupon_code: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional(),
 });
 
-const registerSubscriptionRoutes = (app, { getSupabase, getPrimarySupabase, dbManager, authenticateMerchant, getCredentialService }) => {
+const subscriptionChallengeSchema = createSubscriptionSchema.pick({ plan_id: true, customer_wallet_address: true });
+
+const registerSubscriptionRoutes = (app, {
+    getSupabase,
+    getPrimarySupabase,
+    dbManager,
+    authenticateMerchant,
+    subscriptionRateLimit,
+    couponFailureLimit,
+    getCredentialService,
+}) => {
     // ==========================================
     // ROUTE 3: GET /subscribers (Fetch active subscribers for dashboard)
     // ==========================================
@@ -64,7 +75,27 @@ const registerSubscriptionRoutes = (app, { getSupabase, getPrimarySupabase, dbMa
     // ==========================================
     // ROUTE 5: POST /subscriptions (Create Subscription after Handshake)
     // ==========================================
-    app.post('/subscriptions', async (req, res) => {
+    // The checkout signs the returned transaction and sends it back as `wallet_proof` (#411)
+    app.post('/subscriptions/challenge', subscriptionRateLimit, async (req, res) => {
+        const parseResult = subscriptionChallengeSchema.safeParse(req.body);
+        if (!parseResult.success) {
+            return res.status(400).json({ error: formatZodError(parseResult.error) });
+        }
+        const supabase = getPrimarySupabase();
+        if (!supabase) return res.status(500).json({ error: "Supabase client not initialized" });
+        try {
+            const challenge = await issueChallenge(supabase, {
+                wallet: parseResult.data.customer_wallet_address,
+                planId: parseResult.data.plan_id,
+            });
+            res.set('Cache-Control', 'no-store').status(201).json(challenge);
+        } catch (err) {
+            console.error("Error issuing subscription challenge:", err);
+            res.status(500).json({ error: "Could not issue a wallet challenge" });
+        }
+    });
+
+    app.post('/subscriptions', subscriptionRateLimit, async (req, res) => {
         const parseResult = createSubscriptionSchema.safeParse(req.body);
         if (!parseResult.success) {
             return res.status(400).json({ error: formatZodError(parseResult.error) });
@@ -76,6 +107,23 @@ const registerSubscriptionRoutes = (app, { getSupabase, getPrimarySupabase, dbMa
         if (!dbManager.isPrimaryHealthy()) {
             return res.status(503).json({ error: "Primary database is currently unavailable; write operations are suspended" });
         }
+
+        try {
+            const proven = await consumeProof(supabase, {
+                wallet: customer_wallet_address,
+                planId: plan_id,
+                proof: req.body.wallet_proof,
+            });
+            if (!proven) {
+                return res.status(401).json({ error: "A valid wallet signature is required to subscribe", code: "wallet_proof_required" });
+            }
+            if (coupon_code && await couponFailureLimit.isBlocked(req.ip)) return couponFailureLimit.reject(res);
+        } catch (err) {
+            console.error("Error verifying wallet proof:", err);
+            return res.status(500).json({ error: "Could not verify the wallet signature" });
+        }
+        // Each retry signs a new challenge; keep it out of the idempotency request hash
+        delete req.body.wallet_proof;
 
         const result = await executeIdempotently({
             supabase,
@@ -148,7 +196,10 @@ const registerSubscriptionRoutes = (app, { getSupabase, getPrimarySupabase, dbMa
                 });
                 data = Array.isArray(redeemed.data) ? redeemed.data[0] : redeemed.data;
                 error = redeemed.error;
-                if (error?.code === 'P7501') return { status: 422, body: { error: 'Coupon invalid or incompatible with plan' } };
+                if (error?.code === 'P7501') {
+                    await couponFailureLimit.recordFailure(req.ip);
+                    return { status: 422, body: { error: 'Coupon invalid or incompatible with plan' } };
+                }
                 if (error?.code === 'P7502') return { status: 409, body: { error: 'Coupon redemption limit reached' } };
                 if (error?.code === 'P7503') return { status: 404, body: { error: 'Plan not found' } };
             } else {
