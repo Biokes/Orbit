@@ -19,6 +19,12 @@ import {
 import type { GiftPass } from "../dashboard-types";
 import { useAuth } from "@/lib/auth-context";
 import {
+  createGiftPassesBatch,
+  deleteGiftPass,
+  fetchGiftPasses,
+  updateGiftPass,
+} from "@/lib/api";
+import {
   GIFT_DURATION_OPTIONS,
   GIFT_PLAN_OPTIONS,
   MAX_PASS_QUANTITY,
@@ -68,52 +74,75 @@ export function GiftPassesView() {
   const plan = GIFT_PLAN_OPTIONS.find((option) => option.id === planId) ?? GIFT_PLAN_OPTIONS[0];
   const total = totalPassPrice(plan.monthlyAmount, months, quantity);
 
-  // Load persisted passes once per merchant.
+  // Load persisted passes from backend when authenticated, or demo localStorage otherwise.
   useEffect(() => {
     if (!storageKey) {
+      try {
+        const raw = localStorage.getItem("orbit_passes:demo");
+        if (raw) {
+          const parsed = JSON.parse(raw) as GiftPass[];
+          setPasses(parsed);
+          if (parsed.length > 0) setStep(3);
+        }
+      } catch {
+        // ignore malformed storage
+      }
       setLoaded(true);
       return;
     }
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw) as GiftPass[];
-        setPasses(parsed);
-        if (parsed.length > 0) setStep(3);
-      }
-    } catch {
-      // ignore malformed storage
-    }
-    setLoaded(true);
+
+    const controller = new AbortController();
+    fetchGiftPasses(controller.signal)
+      .then((rows) => {
+        setPasses(rows);
+        if (rows.length > 0) setStep(3);
+      })
+      .catch(() => {
+        setPasses([]);
+      })
+      .finally(() => setLoaded(true));
+    return () => controller.abort();
   }, [storageKey]);
 
   useEffect(() => {
-    if (!loaded || !storageKey) return;
+    if (!loaded || storageKey) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify(passes));
+      localStorage.setItem("orbit_passes:demo", JSON.stringify(passes));
     } catch {
       // storage unavailable
     }
   }, [passes, loaded, storageKey]);
 
-  const markClaimed = useCallback((id?: string) => {
-    setPasses((previous) => {
-      const target =
-        (id && previous.find((item) => item.id === id && item.state === "unclaimed")) ||
-        previous.find((item) => item.state === "unclaimed");
-      if (!target) return previous;
-      return previous.map((item) =>
-        item.id === target.id
-          ? {
-              ...item,
-              state: "claimed" as const,
-              claimedAt: new Date().toISOString(),
-              claimedBy: "G" + Math.random().toString(36).toUpperCase().slice(2, 10) + "…",
-            }
-          : item
-      );
-    });
-  }, []);
+  const markClaimed = useCallback(
+    (id?: string) => {
+      setPasses((previous) => {
+        const target =
+          (id && previous.find((item) => item.id === id && item.state === "unclaimed")) ||
+          previous.find((item) => item.state === "unclaimed");
+        if (!target) return previous;
+        const claimedAt = new Date().toISOString();
+        const claimedBy = "G" + Math.random().toString(36).toUpperCase().slice(2, 10) + "…";
+        if (storageKey) {
+          void updateGiftPass(target.id, {
+            state: "claimed",
+            claimed_at: claimedAt,
+            claimed_by: claimedBy,
+          }).catch(() => {});
+        }
+        return previous.map((item) =>
+          item.id === target.id
+            ? {
+                ...item,
+                state: "claimed" as const,
+                claimedAt,
+                claimedBy,
+              }
+            : item
+        );
+      });
+    },
+    [storageKey]
+  );
 
   // Simulated live redemption feed for the demo.
   useEffect(() => {
@@ -133,10 +162,21 @@ export function GiftPassesView() {
     setIsPaying(true);
     setBanner("");
     // Collect the one-time pre-paid payment, then mint the claim links.
-    setTimeout(() => {
+    setTimeout(async () => {
       const origin = typeof window !== "undefined" ? window.location.origin : undefined;
       const created = createGiftPasses({ plan, months, quantity, origin });
-      setPasses((previous) => [...created, ...previous]);
+      if (storageKey) {
+        try {
+          const saved = await createGiftPassesBatch(created);
+          setPasses((previous) => [...saved, ...previous]);
+        } catch (err) {
+          setBanner(err instanceof Error ? err.message : "Failed to save gift passes.");
+          setIsPaying(false);
+          return;
+        }
+      } else {
+        setPasses((previous) => [...created, ...previous]);
+      }
       setIsPaying(false);
       setStep(3);
       setBanner(
@@ -151,7 +191,14 @@ export function GiftPassesView() {
     setTimeout(() => setCopiedKey(null), 1600);
   };
 
-  const removePass = (id: string) => {
+  const removePass = async (id: string) => {
+    if (storageKey) {
+      try {
+        await deleteGiftPass(id);
+      } catch {
+        return;
+      }
+    }
     setPasses((previous) => previous.filter((pass) => pass.id !== id));
   };
 

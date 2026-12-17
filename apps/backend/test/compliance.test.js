@@ -7,11 +7,12 @@ import { createFakeSupabase } from './fakeSupabase.js';
 const require = createRequire(import.meta.url);
 const { registerComplianceRoutes } = require('../compliance.js');
 
-function buildApp(supabase, { authed = true } = {}) {
+function buildApp(supabase, { authed = true, merchantId = 'merch-1' } = {}) {
   const app = express();
+  app.use(express.json());
   const authenticateMerchant = (req, res, next) => {
     if (!authed) return res.status(401).json({ error: 'Unauthorized' });
-    req.merchant = { id: 'merch-1' };
+    req.merchant = { id: merchantId };
     next();
   };
   registerComplianceRoutes(app, () => supabase, authenticateMerchant);
@@ -76,5 +77,44 @@ describe('compliance', () => {
     expect(csvRes.headers['content-type']).toContain('text/csv');
     expect(csvRes.text).toContain('recipient_wallet,amount,currency,tax_type,created_at');
     expect(csvRes.text).toContain('"GW1"');
+  });
+
+  it('persists tax profile and contractor records per merchant and masks tax IDs (#408)', async () => {
+    const supabase = createFakeSupabase({
+      merchant_tax_profiles: [],
+      contractor_tax_records: [],
+    });
+    const app1 = buildApp(supabase, { merchantId: 'merch-1' });
+    const app2 = buildApp(supabase, { merchantId: 'merch-2' });
+
+    const putProfile = await request(app1).put('/compliance/tax-profile').send({
+      businessLegalName: 'Acme Corp',
+      registeredEntityAddress: '100 Main St',
+      country: 'us',
+      taxId: '84-2194812',
+    });
+    expect(putProfile.status).toBe(200);
+    expect(putProfile.body.profile.taxId).toBe('******4812');
+    expect(putProfile.body.profile.taxId).not.toContain('84-219');
+
+    const getProfile2 = await request(app2).get('/compliance/tax-profile');
+    expect(getProfile2.status).toBe(200);
+    expect(getProfile2.body.profile).toBeNull();
+
+    const putContractor = await request(app1).put('/compliance/contractors').send({
+      walletAddress: 'GD3AGJRMLRKRTQKBVMLT6AW34IZZ3IEALRHTY247BBNISVS452SMQDPG',
+      legalName: 'Charlie Vance',
+      country: 'US',
+      taxId: '12-3456789',
+      taxForm: 'W-9',
+      withholdingExempt: false,
+    });
+    expect(putContractor.status).toBe(200);
+    expect(putContractor.body.contractor.taxId).toBe('******6789');
+
+    const list1 = await request(app1).get('/compliance/contractors');
+    expect(list1.status).toBe(200);
+    expect(list1.body.contractors).toHaveLength(1);
+    expect(list1.body.contractors[0].taxId).toBe('******6789');
   });
 });

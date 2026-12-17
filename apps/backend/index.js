@@ -40,6 +40,8 @@ const {
     processDunningRetries,
 } = require('./dunning');
 const { registerComplianceRoutes } = require('./compliance');
+const { registerDomainRoutes } = require('./domains');
+const { registerGiftPassRoutes } = require('./gift-passes');
 const { registerDunningWorkflowRoutes, loadDunningWorkflow } = require('./dunning-workflow');
 const { registerSigningSessionRoutes } = require('./signing-sessions');
 const { registerTransactionExportRoute, confirmedSettlementAmount } = require('./transaction-report');
@@ -2368,6 +2370,8 @@ app.post('/webhooks/:id/backfill', authenticateMerchant, async (req, res) => {
 });
 
 registerComplianceRoutes(app, getSupabase, authenticateMerchant);
+registerDomainRoutes(app, getSupabase, authenticateMerchant);
+registerGiftPassRoutes(app, getSupabase, authenticateMerchant);
 registerOrganizationRoutes(app, getSupabase, authenticateMerchant);
 registerInvoiceRoutes(app, getSupabase, authenticateMerchant);
 registerRpcProxyRoute(app);
