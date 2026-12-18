@@ -8,6 +8,7 @@ const { StrKey, Keypair, rpc, Networks, TransactionBuilder, Contract, Address } 
 const { executeIdempotently, withBillingLock, sendResult } = require('./idempotency');
 const { API_KEY_ENVIRONMENTS, issueApiKey, requireApiKey } = require('./apiKeys');
 const {
+    createFailureLimiter,
     createRateLimiter,
     createStoreFromEnv,
     apiKeyTierLimit,
@@ -15,7 +16,7 @@ const {
     resolveApiKeyTier,
 } = require('./rateLimit');
 const { createReputationScorer, createHorizonWalletLookup } = require('./reputation');
-const { isRelayerError, createRelayerFromEnv } = require('./relayer');
+const { createRelayerFromEnv } = require('./relayer');
 const { createFeeEstimator } = require('./fee-estimator');
 const { getAuditLogsQuerySchema, getClientIp, getActorAddress, writeAuditLog } = require('./audit');
 const {
@@ -36,7 +37,6 @@ const {
     DUNNING_INTERVAL_DAYS,
     MAX_DUNNING_RETRIES,
     calculateNextDunningRetry,
-    generateRecoveryLink,
     markSubscriptionPastDue,
     processDunningRetries,
 } = require('./dunning');
@@ -47,7 +47,7 @@ const { registerTransactionExportRoute, confirmedSettlementAmount } = require('.
 const { registerCustomerPortalRoutes } = require('./customer-portal');
 const { registerFailureRecoveryRoutes } = require('./failure-recovery');
 const { registerAnalyticsRoutes } = require('./analytics');
-const { registerCouponRoutes, normalizeCode } = require('./coupons');
+const { registerCouponRoutes } = require('./coupons');
 const { registerGraphql } = require('./graphql');
 const { registerMultisigRoutes } = require('./multisig');
 const { registerPayrollBatchRoutes } = require('./payroll-batches');
@@ -57,17 +57,13 @@ const { configuredIndexer, registerIndexerRoutes } = require('./ledger-indexer')
 const { recordPullFailure, registerBillingResolutionRoutes } = require('./billing-resolution');
 const {
     isFiatCurrency,
-    getRate,
-    calculateUsdcUnits,
     quoteUsdcAmount,
-    getSupportedRates,
     startOracleWorker,
     SlippageError,
     RateUnavailableError,
 } = require('./oracle');
 const {
     createExchangeRateWorker,
-    buildRatePayload,
 } = require('./exchange-rates');
 const {
     createPayoutSplitDispatcher,
@@ -115,6 +111,19 @@ const {
 const { registerGiftPassRoutes } = require('./gift-passes');
 const { registerMerchantNotificationRoutes } = require('./merchant-notifications');
 const { registerChurnSurveyRoutes } = require('./churn-survey');
+
+const {
+    triggerPullSchema,
+    isNoRowsError,
+    isForeignKeyError,
+    formatZodError,
+    merchantMismatch,
+    MERCHANT_MISMATCH_ERROR,
+} = require('./routes/shared');
+const { registerPlanRoutes } = require('./routes/plans');
+const { registerSubscriptionRoutes } = require('./routes/subscriptions');
+const { registerRateRoutes } = require('./routes/rates');
+const { registerRelayRoutes } = require('./routes/relay');
 
 const app = express();
 app.disable('x-powered-by');
@@ -374,77 +383,9 @@ const waitForTransaction = async (server, hash, { timeoutMs = TX_POLL_TIMEOUT_MS
 // VALIDATION SCHEMAS
 // ==========================================
 
-const stellarAddressSchema = z.string().refine(
-    (val) => StrKey.isValidEd25519PublicKey(val),
-    { message: "must be a valid Stellar Ed25519 public address" }
-);
-
-// merchant_id is taken from the API key; a client-supplied value is only checked against it
-const optionalMerchantIdSchema = z.string().uuid("merchant_id must be a valid UUID").optional();
-
-// USDC plans store raw token units (USDC has 7 decimals, so 290000000 = 29
-// USDC), same as the contract's amount_per_interval. Fiat plans (USD/EUR) store
-// a price_amount in that currency, which the exchange rate oracle converts to
-// raw USDC units at the moment of pull (#96).
-const usdcPlanSchema = z.object({
-    merchant_id: optionalMerchantIdSchema,
-    name: z.string().trim().min(1, "name cannot be empty"),
-    usdc_amount: z.coerce.number()
-        .int("usdc_amount must be an integer in raw token units")
-        .positive("usdc_amount must be greater than 0"),
-    interval_seconds: z.coerce.number().int().positive("interval_seconds must be a positive integer"),
-    currency: z.enum(['USDC']).default('USDC'),
-});
-
-const fiatPlanSchema = z.object({
-    merchant_id: optionalMerchantIdSchema,
-    name: z.string().trim().min(1, "name cannot be empty"),
-    price_amount: z.coerce.number()
-        .positive("price_amount must be greater than 0"),
-    interval_seconds: z.coerce.number().int().positive("interval_seconds must be a positive integer"),
-    currency: z.enum(['USD', 'EUR']),
-});
-
-// Validates the body against the schema for its pricing currency, so a USDC
-// plan still requires usdc_amount and a fiat plan still requires price_amount.
-const parseCreatePlanBody = (body) => {
-    const currencyResult = z
-        .object({ currency: z.enum(['USDC', 'USD', 'EUR']) })
-        .safeParse({ currency: body?.currency ?? 'USDC' });
-    if (!currencyResult.success) return currencyResult;
-
-    return currencyResult.data.currency === 'USDC'
-        ? usdcPlanSchema.safeParse(body)
-        : fiatPlanSchema.safeParse(body);
-};
-
-const getPlanParamsSchema = z.object({
-    id: z.string().uuid("id parameter must be a valid UUID"),
-});
-
-const getSubscribersQuerySchema = z.object({
-    merchant_id: optionalMerchantIdSchema,
-});
-
-const createSubscriptionSchema = z.object({
-    plan_id: z.string().uuid("plan_id must be a valid UUID"),
-    customer_wallet_address: stellarAddressSchema,
-    metadata: z.record(z.any()).optional().default({}),
-    coupon_code: z.string().trim().min(3).max(32).regex(/^[A-Za-z0-9_-]+$/).optional(),
-});
-
-const triggerPullSchema = z.object({
-    subscription_id: z.string().uuid("subscription_id must be a valid UUID"),
-}).strict();
-
 const submitPullSchema = z.object({
     subscription_id: z.string().uuid("subscription_id must be a valid UUID"),
     signed_xdr: z.string().min(1, "signed_xdr is required"),
-}).strict();
-
-const relaySubmitPullSchema = z.object({
-    subscription_id: z.string().uuid("subscription_id must be a valid UUID"),
-    signed_auth_entry_xdr: z.string().min(1, "signed_auth_entry_xdr is required"),
 }).strict();
 
 const createApiKeySchema = z.object({
@@ -456,6 +397,15 @@ const apiKeyParamsSchema = z.object({
     id: z.string().uuid("id parameter must be a valid UUID"),
 });
 
+// Checkout creates subscriptions without an API key, so it is throttled per client IP (#411).
+// req.ip, not X-Forwarded-For: a caller could rotate that header to escape the limit.
+const subscriptionRateLimit = createRateLimiter({
+    name: 'subscribe',
+    store: rateLimitStore,
+    windowMs: Number(process.env.SUBSCRIPTION_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+    limit: Number(process.env.SUBSCRIPTION_RATE_LIMIT_MAX) || 20,
+    keyGenerator: (req) => req.ip,
+    message: "Subscription rate limit exceeded, please retry later",
 // PostgREST reports a .single() lookup that matched no rows as an error, not as empty data
 const isNoRowsError = (error) => error?.code === 'PGRST116';
 
@@ -632,7 +582,27 @@ app.get('/subscribers', authenticateMerchant, async (req, res) => {
         sendServerError(res, err);
     }
 });
+app.locals.rateLimiters.subscription = subscriptionRateLimit;
 
+// Failed coupon lookups have their own, stricter allowance so codes cannot be guessed (#411)
+const couponFailureLimit = createFailureLimiter({
+    name: 'coupon-failure',
+    store: rateLimitStore,
+    windowMs: Number(process.env.COUPON_FAILURE_WINDOW_MS) || 15 * 60 * 1000,
+    limit: Number(process.env.COUPON_FAILURE_MAX) || 10,
+    message: "Too many invalid coupon codes, please retry later",
+});
+
+registerPlanRoutes(app, { getPrimarySupabase, getReadSupabase, dbManager, authenticateMerchant, verifyRequestSignature });
+registerSubscriptionRoutes(app, {
+    getSupabase,
+    getPrimarySupabase,
+    dbManager,
+    authenticateMerchant,
+    subscriptionRateLimit,
+    couponFailureLimit,
+    // Registered further down; only needed once a request arrives
+    getCredentialService: () => credentialService,
 // ==========================================
 // ROUTE: GET /rates (Exchange rate oracle)
 // ==========================================
@@ -668,6 +638,7 @@ app.get('/api/rates', async (req, res) => {
         sendServerError(res, err);
     }
 });
+registerRateRoutes(app, { getReadSupabase, getExchangeRateWorker });
 
 // ==========================================
 // ROUTE 4: POST /trigger-pull (The Blockchain Bridge)
@@ -1128,6 +1099,18 @@ app.post('/submit-pull', authenticateMerchant, verifyRequestSignature, async (re
     }
 });
 
+registerRelayRoutes(app, {
+    getSupabase,
+    getRelayer,
+    authenticateMerchant,
+    relayRateLimit,
+    sponsorRateLimit,
+    loadPullContext,
+    applyPullOutcome,
+    waitForTransaction,
+    txPollTimeoutMs: TX_POLL_TIMEOUT_MS,
+    txPollIntervalMs: TX_POLL_INTERVAL_MS,
+    relayLockTtlSeconds,
 // ==========================================
 // ROUTE 4b: Sponsored pulls through the fee-bump relayer
 // ==========================================
@@ -2439,7 +2422,7 @@ setDeliveryObserver(createDeliveryAlertObserver(getSupabase, { throttleStore: ra
 setEndpointAlertNotifier(createEndpointAlertNotifier(getSupabase, { throttleStore: rateLimitStore }));
 registerCustomerPortalRoutes(app, getSupabase, getSorobanServer);
 registerFailureRecoveryRoutes(app, getSupabase, authenticateMerchant);
-registerCouponRoutes(app, getSupabase, authenticateMerchant);
+registerCouponRoutes(app, getSupabase, authenticateMerchant, couponFailureLimit);
 registerBillingResolutionRoutes(app, getSupabase, authenticateMerchant, loadPullContext, getSorobanServer);
 registerPayoutSplitRoutes(app, getSupabase, authenticateMerchant, {
     resolveDispatcher: () => getPayoutSplitDispatcher(),
