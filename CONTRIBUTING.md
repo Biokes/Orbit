@@ -50,7 +50,9 @@ See [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) for how the pieces fit together
 
 - Rust (stable) with the `wasm32v1-none` target: `rustup target add wasm32v1-none`
 - [Stellar CLI](https://developers.stellar.org/docs/tools/stellar-cli)
-- Node.js 18+ and npm 9+
+- Node.js 22 (the version in [`.nvmrc`](.nvmrc), which CI also uses) and npm 10+.
+  With nvm: `nvm use`; with fnm: `fnm use`. Every package declares `engines.node`,
+  so npm warns when another major is active.
 
 ### Contract
 
