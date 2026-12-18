@@ -3,9 +3,12 @@
 #![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
-    contract, contractclient, contracterror, contractimpl, contracttype, panic_with_error,
-    symbol_short, token, Address, Bytes, BytesN, Env, String, Symbol, Vec,
+    contract, contractclient, contractimpl, contracttype, panic_with_error, symbol_short, token,
+    Address, Bytes, BytesN, Env, String, Symbol, Vec,
 };
+
+pub mod errors;
+pub use errors::{DelegatedAuthError, OrbitContractError};
 
 /// Approximate duration of one Stellar ledger in seconds (~5 seconds per ledger).
 pub const SECONDS_PER_LEDGER: u64 = 5;
@@ -39,49 +42,6 @@ pub const UNLIMITED_LIFETIME_CAP: i128 = -1;
 
 /// Domain separator for the canonical Merkle reward leaf preimage.
 pub const REWARD_LEAF_DOMAIN: &[u8] = b"orbit:reward:leaf:v1";
-
-/// Structured errors for the #300/#302 features. Existing entrypoints keep
-/// their historical assertion messages; new guards expose stable codes.
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum OrbitContractError {
-    InvalidMerkleProof = 300,
-    AlreadyClaimed = 301,
-    MissingMerkleRoot = 302,
-    InvalidRewardAmount = 303,
-    UnauthorizedRootUpdate = 304,
-    InvalidMerkleRoot = 305,
-    VaultExpired = 306,
-    LifetimeCapExceeded = 307,
-    InvalidVaultLimit = 308,
-    /// #223: fund-moving entrypoints are disabled by the circuit breaker.
-    EmergencyPaused = 309,
-    /// #226: a pull would breach the rolling-window cumulative cap.
-    RateLimitExceeded = 310,
-    /// #226: invalid window duration or cumulative ceiling.
-    InvalidRateLimit = 311,
-    /// #224: fee basis points exceed the 10% ceiling.
-    InvalidFeeConfig = 312,
-    /// #223: caller is not the configured protocol admin.
-    UnauthorizedAdmin = 313,
-    /// #225: malformed milestone escrow configuration.
-    InvalidMilestoneEscrow = 314,
-    /// #225: milestone already released or escrow finalized.
-    MilestoneAlreadyReleased = 315,
-    /// #225: dispute resolution attempted on a non-disputed escrow.
-    MilestoneNotDisputed = 316,
-    /// #225: dispute splits do not add up to the remaining balance.
-    InvalidDisputeSplit = 317,
-    /// #353: the vault is frozen, either by its subscriber (`pause_vault`) or by
-    /// the merchant (`batch_pause_vaults`). Pulls revert with this code.
-    VaultPaused = 318,
-    /// #363: revenue split basis points do not add up to exactly 10,000.
-    RevenueSplitBpsMismatch = 319,
-    /// #363: revenue split list is empty, too long, has a zero share or a
-    /// duplicate recipient.
-    InvalidRevenueSplit = 320,
-}
 
 /// Sentinel `pull_sequence` for a vault that has never settled a pull.
 /// Lets the very first pull through while every later pull must advance the
@@ -191,24 +151,6 @@ pub struct DelegatedVaultAuth {
 
 /// Cap cryptographic checks and storage writes in one batch transaction.
 pub const MAX_DELEGATED_VAULT_BATCH: u32 = 20;
-
-/// Errors returned by `create_vault_delegated` (#296).
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum DelegatedAuthError {
-    /// The subscriber cannot have produced an Ed25519 signature (not an
-    /// Ed25519 account address). A signature that fails verification against
-    /// the subscriber's key is rejected by the host's Ed25519 check, which
-    /// aborts the invocation before this error could be returned.
-    InvalidSignature = 1,
-    /// `nonce` is not the subscriber's current nonce: replayed or stale.
-    InvalidNonce = 2,
-    /// The current ledger is past `expiry_ledger`.
-    SignatureExpired = 3,
-    /// `amount` or `interval_ledgers` is not positive, or the interval overflows.
-    InvalidAuthorization = 4,
-}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1624,13 +1566,13 @@ fn save_milestone_escrow(env: &Env, escrow: &MilestoneEscrow) {
     );
 }
 
-fn shareholder_weight(state: &RevenuePoolState, shareholder: &Address) -> u32 {
+fn shareholder_weight(env: &Env, state: &RevenuePoolState, shareholder: &Address) -> u32 {
     for entry in state.pool.shareholders.iter() {
         if entry.0 == *shareholder {
             return entry.1;
         }
     }
-    panic!("Address is not a shareholder")
+    panic_with_error!(env, OrbitContractError::NotAShareholder)
 }
 
 fn clear_recovery_state(env: &Env, user: &Address, merchant: &Address) {
@@ -1993,7 +1935,7 @@ impl OrbitContract {
             .persistent()
             .get(&pool_key)
             .expect("Revenue pool does not exist");
-        let weight = i128::from(shareholder_weight(&state, &shareholder));
+        let weight = i128::from(shareholder_weight(&env, &state, &shareholder));
         let gross_entitlement = weight
             .checked_mul(state.acc_per_share)
             .expect("Dividend entitlement overflow")
@@ -5872,10 +5814,20 @@ impl OrbitContract {
             );
         }
 
+        if data.tokens.len() != data.amounts_per_interval.len() {
+            panic_with_error!(&env, OrbitContractError::InvalidBasketVault);
+        }
+
         let contract = env.current_contract_address();
         for i in 0..data.tokens.len() {
-            let token = data.tokens.get(i).unwrap();
-            let amount = data.amounts_per_interval.get(i).unwrap();
+            let token = data
+                .tokens
+                .get(i)
+                .unwrap_or_else(|| panic_with_error!(&env, OrbitContractError::InvalidBasketVault));
+            let amount = data
+                .amounts_per_interval
+                .get(i)
+                .unwrap_or_else(|| panic_with_error!(&env, OrbitContractError::InvalidBasketVault));
             token::Client::new(&env, &token).transfer_from(&contract, &user, &merchant, &amount);
         }
 

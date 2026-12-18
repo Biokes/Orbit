@@ -1148,3 +1148,17 @@ REVOKE ALL ON TABLE escrow_disputes FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON escrow_disputes TO service_role;
 
 
+
+-- 16. Merchant analytics challenges
+CREATE TABLE IF NOT EXISTS merchant_analytics_challenges (
+    id UUID PRIMARY KEY,
+    merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+    wallet_address TEXT NOT NULL,
+    message TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS merchant_analytics_challenges_expiry_idx
+    ON merchant_analytics_challenges(expires_at);
+ALTER TABLE merchant_analytics_challenges ENABLE ROW LEVEL SECURITY;
