@@ -9,5 +9,8 @@
     "typecheck": "npm --prefix apps/frontend run typecheck",
     "dev:frontend": "npm --prefix apps/frontend run dev",
     "dev:backend": "node apps/backend/index.js"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
