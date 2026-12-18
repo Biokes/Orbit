@@ -28,7 +28,6 @@ import {
   Calculator,
 } from "lucide-react";
 import { connectFreighter } from "@/lib/freighter";
-import { signMessage } from "@stellar/freighter-api";
 import { useTranslations } from "next-intl";
 import Papa from "papaparse";
 import { StrKey } from "@stellar/stellar-sdk";
@@ -37,8 +36,23 @@ import { useTeam } from "@/lib/team-context";
 import { useAuth } from "@/lib/auth-context";
 import { Contractor, duplicateWallets, mergeDuplicateRecipients, filterAndSortRecipients, parsePayrollAmount } from "@/lib/payroll";
 import { isDemoModeSession } from "@/lib/demo-mode";
-import { fetchPayrollContacts, savePayrollContact, deletePayrollContact } from "@/lib/api";
-import { simulatePayrollRun } from "@/lib/payroll-simulation";
+import {
+  createMultisigProposal,
+  fetchPayrollContacts,
+  savePayrollContact,
+  deletePayrollContact,
+  recordPayrollBatch,
+} from "@/lib/api";
+import { ORBIT_CONTRACT_ID, USDC_CONTRACT_ID, simulatePayrollRun } from "@/lib/payroll-simulation";
+import {
+  approveOnChainPayrollProposal,
+  createOnChainPayrollProposal,
+  executeBatchPayroll,
+  executeOnChainPayrollProposal,
+  payrollExplorerUrl,
+  prepareBatchPayrollEnvelope,
+  readOnChainPayrollProposal,
+} from "@/lib/payroll-transactions";
 import { PayrollSimulationModal } from "../modals/payroll-simulation-modal";
 import { MilestonePayrollPanel } from "./milestone-payroll-panel";
 import { SplitCalculator } from "../split-calculator";
@@ -137,6 +151,7 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   );
   const [isExecuting, setIsExecuting] = useState(false);
   const [disbursedSuccess, setDisbursedSuccess] = useState<string | null>(null);
+  const [disbursedTxHash, setDisbursedTxHash] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [isSimulationOpen, setIsSimulationOpen] = useState(false);
   const [simulationResult, setSimulationResult] = useState<PayrollSimulationResult | null>(null);
@@ -183,6 +198,7 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   const [signModalError, setSignModalError] = useState("");
   const [isExecutingMultiSig, setIsExecutingMultiSig] = useState(false);
   const [multiSigExecutedSuccess, setMultiSigExecutedSuccess] = useState<string | null>(null);
+  const [multiSigExecutedTxHash, setMultiSigExecutedTxHash] = useState<string | null>(null);
   const [copiedProposalId, setCopiedProposalId] = useState<string | null>(null);
 
   const handleCopyProposalLink = async (proposalId: string) => {
@@ -197,8 +213,7 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
     }
   };
 
-  const [proposals, setProposals] = useState<MultiSigProposal[]>([
-    {
+  const [proposals, setProposals] = useState<MultiSigProposal[]>(() => isDemoMode ? [{
       id: "prop_batch_9421",
       title: "Core Engineering Sprint 42 Contractor Disbursement",
       tokenContract: "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
@@ -235,8 +250,64 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
           signed: false,
         },
       ],
-    },
-  ]);
+    }] : []);
+
+  const handleCreatePayrollProposal = async () => {
+    setSignModalError("");
+    try {
+      if (!canRunPayroll || !canDisburse) throw new Error("Prepare and validate the payroll batch before creating a proposal.");
+      const connection = await connectFreighter();
+      if (!connection.ok) throw new Error(connection.error);
+      if (user?.walletAddress && connection.address !== user.walletAddress) {
+        throw new Error("Connect the wallet that authenticated this merchant.");
+      }
+      const created = await createOnChainPayrollProposal(recipients, connection.address);
+      const proposal: MultiSigProposal = {
+        id: created.proposalId,
+        title: `Payroll batch for ${recipients.length} recipients`,
+        tokenContract: USDC_CONTRACT_ID,
+        tokenSymbol: "USDC",
+        threshold: created.threshold,
+        totalSigners: created.signers.length,
+        createdAt: new Date().toISOString(),
+        creator: connection.address,
+        status: "pending_signatures",
+        recipients,
+        signers: created.signers.map((address, index) => ({
+          address,
+          name: address === connection.address ? user?.businessName || "Merchant" : `Signer ${index + 1}`,
+          role: `Authorized signer ${index + 1}`,
+          signed: false,
+        })),
+      };
+      setProposals((previous) => [proposal, ...previous]);
+      setMultiSigExecutedSuccess(`On-chain payroll proposal ${created.proposalId} created. Proposal transaction: ${created.receipt.hash}`);
+      setMultiSigExecutedTxHash(created.receipt.hash);
+    } catch (error) {
+      setSignModalError(error instanceof Error ? error.message : "Could not create payroll proposal.");
+    }
+  };
+
+  const handleCreateSharedEnvelope = async () => {
+    setSignModalError("");
+    try {
+      if (!canRunPayroll || !canDisburse) throw new Error("Prepare and validate the payroll batch before creating a shared envelope.");
+      const connection = await connectFreighter();
+      if (!connection.ok) throw new Error(connection.error);
+      if (user?.walletAddress && connection.address !== user.walletAddress) {
+        throw new Error("Connect the wallet that authenticated this merchant.");
+      }
+      const envelope = await prepareBatchPayrollEnvelope(recipients, connection.address);
+      const proposal = await createMultisigProposal(
+        `Payroll batch for ${recipients.length} recipients`,
+        envelope,
+      );
+      setMultiSigExecutedSuccess(`Shared transaction proposal ${proposal.id} created. Signers can approve it in the Multi-Sig Coordination Room.`);
+      setMultiSigExecutedTxHash(null);
+    } catch (error) {
+      setSignModalError(error instanceof Error ? error.message : "Could not create shared transaction proposal.");
+    }
+  };
 
   // Submit Cryptographic Signature via Freighter
   const handleSignProposal = async (proposalId: string) => {
@@ -248,27 +319,36 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
       if (!connection.ok) {
         throw new Error(connection.error);
       }
+      const proposal = proposals.find((item) => item.id === proposalId);
+      if (!proposal) throw new Error("Payroll proposal was not found.");
+      const signer = proposal.signers.find((item) => item.address === connection.address);
+      if (!signer) throw new Error("The connected wallet is not an authorized signer for this proposal.");
 
-      const msg = `Orbit Multi-Sig Authorization: Batch Disbursement ${proposalId} on Stellar Soroban`;
-      try {
-        await signMessage(msg, { address: connection.address });
-      } catch {
-        // Proceed with simulated signature verification if mock wallet
+      let signatureTxHash: string;
+      let approvedAddresses: string[];
+      if (isDemoMode) {
+        signatureTxHash = "a7e1c8d3" + Math.random().toString(16).slice(2, 12) + "9f2b";
+        approvedAddresses = [connection.address];
+      } else {
+        const approval = await approveOnChainPayrollProposal(proposalId, connection.address);
+        const chainProposal = await readOnChainPayrollProposal(proposalId, connection.address);
+        if (!chainProposal || !chainProposal.approvals.includes(connection.address)) {
+          throw new Error("The contract did not record this wallet's approval.");
+        }
+        signatureTxHash = approval.hash;
+        approvedAddresses = chainProposal.approvals;
       }
-
-      const generatedSignature = `SIG_ED25519_${connection.address.slice(0, 8)}_${Date.now()}`;
-      const signatureTxHash = "a7e1c8d3" + Math.random().toString(16).slice(2, 12) + "9f2b";
-      const nowStr = new Date().toUTCString();
+      const nowStr = new Date().toISOString();
 
       setProposals((prev) =>
         prev.map((prop) => {
           if (prop.id !== proposalId) return prop;
           const updatedSigners = prop.signers.map((s) => {
-            if (s.address === connection.address || (!s.signed && s.role.includes("Signer #3"))) {
+            if (approvedAddresses.includes(s.address)) {
               return {
                 ...s,
                 signed: true,
-                signature: generatedSignature,
+                signature: isDemoMode ? `SIG_ED25519_${s.address.slice(0, 8)}_demo` : "On-chain approval",
                 timestamp: nowStr,
                 txHash: signatureTxHash,
               };
@@ -277,7 +357,8 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
           });
 
           const signedCount = updatedSigners.filter((s) => s.signed).length;
-          const newStatus = signedCount >= prop.threshold ? "ready_to_execute" : prop.status;
+          const threshold = isDemoMode ? prop.threshold : proposal.threshold;
+          const newStatus = signedCount >= threshold ? "ready_to_execute" : prop.status;
 
           const updatedProp: MultiSigProposal = {
             ...prop,
@@ -301,16 +382,29 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
   const handleExecuteMultiSigBatch = async (proposalId: string) => {
     const prop = proposals.find((p) => p.id === proposalId);
     if (!prop) return;
-    const signedCount = prop.signers.filter((s) => s.signed).length;
-    if (signedCount < prop.threshold) return;
+    if (isDemoMode && prop.signers.filter((s) => s.signed).length < prop.threshold) return;
 
     setIsExecutingMultiSig(true);
     setMultiSigExecutedSuccess(null);
-
-    setTimeout(() => {
-      const settlementHash = "7f9a1b3c5d7e9f1a3b5c7d9e1f3a5b7c9d1e3f4f7e2a9b1c8d3e5f7a1b3c5d7e";
-      const settledTime = new Date().toUTCString();
-
+    setMultiSigExecutedTxHash(null);
+    try {
+      let settlementHash: string;
+      if (isDemoMode) {
+        await new Promise((resolve) => setTimeout(resolve, 1400));
+        settlementHash = "";
+      } else {
+        const connection = await connectFreighter();
+        if (!connection.ok) throw new Error(connection.error);
+        const chainProposal = await readOnChainPayrollProposal(proposalId, connection.address);
+        if (!chainProposal || chainProposal.approvals.length < chainProposal.requiredApprovals) {
+          throw new Error("The on-chain approval threshold has not been met.");
+        }
+        const execution = await executeOnChainPayrollProposal(proposalId, connection.address);
+        const confirmed = await readOnChainPayrollProposal(proposalId, connection.address);
+        if (!confirmed?.executed) throw new Error("The contract did not confirm payroll execution.");
+        settlementHash = execution.hash;
+      }
+      const settledTime = new Date().toISOString();
       setProposals((prev) =>
         prev.map((p) => {
           if (p.id !== proposalId) return p;
@@ -327,11 +421,35 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
         })
       );
 
-      setIsExecutingMultiSig(false);
+      setMultiSigExecutedTxHash(settlementHash || null);
+      if (!isDemoMode) {
+        try {
+          await recordPayrollBatch({
+            contract_id: ORBIT_CONTRACT_ID,
+            token_id: USDC_CONTRACT_ID,
+            recipients: prop.recipients.map((recipient) => ({
+              wallet_address: recipient.walletAddress,
+              amount: Number(recipient.amount).toFixed(7),
+            })),
+            total_amount: prop.recipients.reduce((sum, recipient) => sum + recipient.amount, 0).toFixed(7),
+            tx_hash: settlementHash,
+          });
+        } catch (error) {
+          setSignModalError(error instanceof Error
+            ? `Payroll executed on-chain, but history could not be saved: ${error.message}`
+            : "Payroll executed on-chain, but history could not be saved.");
+        }
+      }
       setMultiSigExecutedSuccess(
-        `Multi-Sig Batch Execution Settled! Atomic payout distributed to all ${prop.recipients.length} recipients on Stellar Testnet (Tx: ${settlementHash.slice(0, 12)}...).`
+        isDemoMode
+          ? `Demo multi-sig run completed for ${prop.recipients.length} recipients. No transaction was broadcast.`
+          : `Multi-Sig batch confirmed for ${prop.recipients.length} recipients. Transaction: ${settlementHash}`
       );
-    }, 1400);
+    } catch (error) {
+      setSignModalError(error instanceof Error ? error.message : "Payroll proposal execution failed.");
+    } finally {
+      setIsExecutingMultiSig(false);
+    }
   };
 
   useEffect(() => {
@@ -606,27 +724,60 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
     setRecipients((prev) => prev.filter((r) => r.id !== id));
   };
 
-  // Run Batch Payroll Trigger (simulates on-chain Soroban batch_disburse execution)
-  const handleRunBatchPayroll = () => {
+  const handleRunBatchPayroll = async () => {
     if (!canDisburse || !canRunPayroll) return;
     setIsExecuting(true);
     setDisbursedSuccess(null);
-
-    // Simulate single ledger transaction on Stellar Soroban
-    setTimeout(() => {
+    setDisbursedTxHash(null);
+    try {
+      if (isDemoMode) {
+        await new Promise((resolve) => setTimeout(resolve, 1300));
+        setRecipients((prev) => prev.map((recipient) => ({ ...recipient, status: "disbursed" })));
+        setDisbursedSuccess(
+          `Demo payroll complete for ${readyCount} recipient wallets (${totalPayout.toLocaleString("en-US", { minimumFractionDigits: 2 })} USDC). No on-chain transaction was sent.`
+        );
+        return;
+      }
+      const connection = await connectFreighter();
+      if (!connection.ok) throw new Error(connection.error);
+      if (user?.walletAddress && connection.address !== user.walletAddress) {
+        throw new Error("Connect the wallet that authenticated this merchant before submitting payroll.");
+      }
+      const receipt = await executeBatchPayroll(recipients, connection.address);
       setRecipients((prev) =>
-        prev.map((r) => ({
-          ...r,
-          status: "disbursed",
-        }))
+        prev.map((recipient) => ({ ...recipient, status: "disbursed" }))
       );
-      setIsExecuting(false);
+      setDisbursedTxHash(receipt.hash);
       setDisbursedSuccess(
-        `Batch Disbursement Succeeded! ${totalPayout.toLocaleString("en-US", {
-          minimumFractionDigits: 2,
-        })} USDC atomically distributed to ${readyCount} contractor wallets in a single ledger block (1.3s finality).`
+        `Confirmed ${totalPayout.toLocaleString("en-US", { minimumFractionDigits: 2 })} USDC payroll for ${readyCount} recipients on Stellar.`
       );
-    }, 1300);
+      try {
+        await recordPayrollBatch({
+          contract_id: ORBIT_CONTRACT_ID,
+          token_id: USDC_CONTRACT_ID,
+          recipients: recipients.map((recipient) => ({
+            wallet_address: recipient.walletAddress,
+            amount: Number(recipient.amount).toFixed(7),
+          })),
+          total_amount: totalPayout.toFixed(7),
+          tx_hash: receipt.hash,
+        });
+      } catch (error) {
+        setUploadErrors([{
+          row: 0,
+          reason: error instanceof Error
+            ? `Payroll is confirmed on-chain (${receipt.hash}), but history could not be saved: ${error.message}`
+            : `Payroll is confirmed on-chain (${receipt.hash}), but history could not be saved.`,
+        }]);
+      }
+    } catch (error) {
+      setUploadErrors([{
+        row: 0,
+        reason: error instanceof Error ? error.message : "Payroll transaction failed.",
+      }]);
+    } finally {
+      setIsExecuting(false);
+    }
   };
 
   // #147 — Read-only pre-flight: build the batch_disburse envelope, simulate it
@@ -692,9 +843,40 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
             <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex items-start gap-3 shadow-xs">
               <CheckCircle2 size={18} className="text-emerald-600 shrink-0 mt-0.5" />
               <div className="flex-1">
-                <span className="font-semibold">Atomic Ledger Execution Confirmed:</span>{" "}
+                <span className="font-semibold">{isDemoMode ? "Demo preview:" : "Payroll status:"}</span>{" "}
                 {multiSigExecutedSuccess}
+                {multiSigExecutedTxHash && (
+                  <a
+                    href={payrollExplorerUrl(multiSigExecutedTxHash)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="ml-2 inline-flex items-center gap-1 font-semibold underline"
+                  >
+                    View transaction <ExternalLink size={12} />
+                  </a>
+                )}
               </div>
+            </div>
+          )}
+          {signModalError && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-900">{signModalError}</div>}
+          {!isDemoMode && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={handleCreatePayrollProposal}
+                disabled={!canDisburse || !canRunPayroll}
+                className="button button-primary disabled:opacity-50"
+              >
+                Create on-chain payroll approval
+              </button>
+              <button
+                type="button"
+                onClick={handleCreateSharedEnvelope}
+                disabled={!canDisburse || !canRunPayroll}
+                className="button button-secondary disabled:opacity-50"
+              >
+                Create shared signed-envelope proposal
+              </button>
             </div>
           )}
 
@@ -1083,6 +1265,9 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
                 </div>
               );
             })}
+            {!proposals.length && <p className="rounded-xl border border-dashed border-black/20 p-6 text-sm text-neutral-500">
+              No payroll proposals yet. Prepare a valid batch in Direct Batch Payroll, then propose it here.
+            </p>}
           </div>
         </div>
       ) : (
@@ -1189,8 +1374,18 @@ export function PayrollView({ autoOpenUpload, onUploadOpened }: PayrollViewProps
         <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex items-start gap-3 animate-in fade-in duration-200 shadow-xs">
           <CheckCircle2 size={18} className="text-emerald-600 shrink-0 mt-0.5" />
           <div className="flex-1">
-            <span className="font-semibold">Atomic Ledger Execution Confirmed:</span>{" "}
+            <span className="font-semibold">{isDemoMode ? "Demo preview:" : "Confirmed on-chain:"}</span>{" "}
             {disbursedSuccess}
+            {disbursedTxHash && (
+              <a
+                href={payrollExplorerUrl(disbursedTxHash)}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-2 inline-flex items-center gap-1 font-semibold underline"
+              >
+                View transaction <ExternalLink size={12} />
+              </a>
+            )}
           </div>
         </div>
       )}
