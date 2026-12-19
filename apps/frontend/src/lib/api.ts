@@ -8,6 +8,8 @@ import {
 import { fromRawUsdc } from "@/lib/usdc";
 import type { ApiPaymentLink, ApiPaymentLinkPlan } from "@/lib/payment-links";
 import type { ApiOrganizationMember } from "@/lib/team-roles";
+import type { CustomDomain, GiftPass } from "@/components/dashboard/dashboard-types";
+import type { ContractorTaxRecord, MerchantTaxProfile } from "@/lib/tax-compliance";
 
 export const ORBIT_API_URL =
   process.env.NEXT_PUBLIC_ORBIT_API_URL || "http://localhost:3001";
@@ -857,51 +859,218 @@ export async function deletePayrollContact(id: string): Promise<void> {
   await handleResponse<{ deleted?: boolean }>(res, "Failed to delete payroll contact");
 }
 
-export async function fetchSettledDisbursements(
-  year: number
-): Promise<Array<{ id: string; contractorAddress: string; amountUsdc: number; settledAt: string }>> {
-  const url = new URL("/api/payroll/disbursements", ORBIT_API_URL);
-  url.searchParams.set("year", String(year));
-  const res = await fetch(url.toString(), {
-    headers: merchantRequestHeaders(),
-  });
-  const data = await handleResponse<{
-    disbursements?: Array<{
-      id: string;
-      contractorAddress: string;
-      amountUsdc: number;
-      settledAt: string;
-    }>;
-  }>(res, "Failed to load settled disbursements");
-  return data.disbursements ?? [];
+// --- Custom Checkout Domains (#407) ---
+
+export interface ApiMerchantDomain {
+  id: string;
+  merchant_id: string;
+  domain: string;
+  verification_status: CustomDomain["sslState"];
+  verification_token: string;
+  cname_target?: string;
+  vanity_slugs?: CustomDomain["vanitySlugs"];
+  created_at: string;
 }
 
-export async function fetchPayrollProposal<T = Record<string, unknown>>(
-  id: string
-): Promise<T | null> {
-  const url = new URL(`/api/payroll/proposals/${encodeURIComponent(id)}`, ORBIT_API_URL);
-  const res = await fetch(url.toString(), {
-    headers: merchantRequestHeaders(),
-  });
-  if (res.status === 404) {
-    return null;
-  }
-  const data = await handleResponse<{ proposal?: T }>(res, "Failed to load payroll proposal");
-  return (data.proposal ?? (data as unknown as T)) || null;
+export function mapApiDomain(row: ApiMerchantDomain): CustomDomain {
+  return {
+    id: row.id,
+    hostname: row.domain,
+    cnameTarget: row.cname_target || "cname.orbit.app",
+    txtName: `_orbit-verify.${row.domain}`,
+    txtValue: `orbit-verify=${row.verification_token}`,
+    verificationToken: row.verification_token,
+    sslState: row.verification_status || "pending_dns",
+    verificationChecks: row.verification_status === "active" ? 3 : 0,
+    vanitySlugs: Array.isArray(row.vanity_slugs) ? row.vanity_slugs : [],
+    createdAt: row.created_at,
+    lastCheckedAt: row.created_at,
+  };
 }
 
-export async function submitVaultLifecycleAction(
-  action: "pause" | "resume" | "cancel",
-  payload: { walletAddress: string; merchantId?: string }
-): Promise<{ txHash?: string; status: string }> {
-  const url = new URL(`/api/vaults/${action}`, ORBIT_API_URL);
-  const res = await fetch(url.toString(), {
+export async function fetchMerchantDomains(signal?: AbortSignal): Promise<CustomDomain[]> {
+  const res = await fetch(new URL("/domains", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ domains?: ApiMerchantDomain[] }>(
+    res,
+    "Failed to load domains"
+  );
+  return (data.domains || []).map(mapApiDomain);
+}
+
+export async function createMerchantDomain(domain: string): Promise<CustomDomain> {
+  const res = await fetch(new URL("/domains", ORBIT_API_URL).toString(), {
     method: "POST",
     headers: merchantRequestHeaders(),
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ domain }),
   });
-  return handleResponse<{ txHash?: string; status: string }>(
+  const data = await handleResponse<{ domain: ApiMerchantDomain }>(
     res,
-    `Failed to ${action} vault`
+    "Failed to add domain"
   );
+  return mapApiDomain(data.domain);
+}
+
+export async function deleteMerchantDomain(id: string): Promise<void> {
+  const res = await fetch(new URL(`/domains/${encodeURIComponent(id)}`, ORBIT_API_URL).toString(), {
+    method: "DELETE",
+    headers: merchantRequestHeaders(),
+  });
+  await handleResponse<{ deleted?: boolean }>(res, "Failed to delete domain");
+}
+
+// --- Gift Passes (#408) ---
+
+export interface ApiGiftPass {
+  id: string;
+  merchant_id: string;
+  code: string;
+  plan_id: string;
+  plan_name: string;
+  months: number;
+  amount: number | string;
+  claim_url: string;
+  state: GiftPass["state"];
+  claimed_at?: string | null;
+  claimed_by?: string | null;
+  created_at: string;
+}
+
+export function mapApiGiftPass(row: ApiGiftPass): GiftPass {
+  const months = Number(row.months) || 1;
+  const amount = Number(row.amount) || 0;
+  const createdMs = Date.parse(row.created_at) || Date.now();
+  return {
+    id: row.id,
+    code: row.code,
+    planId: row.plan_id,
+    planName: row.plan_name,
+    months,
+    monthlyAmount: Math.round((amount / months) * 100) / 100,
+    amount,
+    claimUrl: row.claim_url,
+    state: row.state,
+    claimedAt: row.claimed_at || undefined,
+    claimedBy: row.claimed_by || undefined,
+    createdAt: row.created_at,
+    expiresAt: new Date(createdMs + months * 30 * 86400 * 1000).toISOString(),
+  };
+}
+
+export async function fetchGiftPasses(signal?: AbortSignal): Promise<GiftPass[]> {
+  const res = await fetch(new URL("/gift-passes", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ passes?: ApiGiftPass[] }>(
+    res,
+    "Failed to load gift passes"
+  );
+  return (data.passes || []).map(mapApiGiftPass);
+}
+
+export async function createGiftPassesBatch(passes: GiftPass[]): Promise<GiftPass[]> {
+  const res = await fetch(new URL("/gift-passes", ORBIT_API_URL).toString(), {
+    method: "POST",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify({
+      passes: passes.map((p) => ({
+        code: p.code,
+        plan_id: p.planId,
+        plan_name: p.planName,
+        months: p.months,
+        amount: p.amount,
+        claim_url: p.claimUrl,
+        state: p.state,
+      })),
+    }),
+  });
+  const data = await handleResponse<{ passes?: ApiGiftPass[] }>(
+    res,
+    "Failed to create gift passes"
+  );
+  return (data.passes || []).map(mapApiGiftPass);
+}
+
+export async function updateGiftPass(
+  id: string,
+  patch: { state: GiftPass["state"]; claimed_at?: string | null; claimed_by?: string | null }
+): Promise<GiftPass> {
+  const res = await fetch(new URL(`/gift-passes/${encodeURIComponent(id)}`, ORBIT_API_URL).toString(), {
+    method: "PATCH",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(patch),
+  });
+  const data = await handleResponse<{ pass: ApiGiftPass }>(res, "Failed to update gift pass");
+  return mapApiGiftPass(data.pass);
+}
+
+export async function deleteGiftPass(id: string): Promise<void> {
+  const res = await fetch(new URL(`/gift-passes/${encodeURIComponent(id)}`, ORBIT_API_URL).toString(), {
+    method: "DELETE",
+    headers: merchantRequestHeaders(),
+  });
+  await handleResponse<{ deleted?: boolean }>(res, "Failed to delete gift pass");
+}
+
+// --- Tax Compliance (#408) ---
+
+export async function fetchTaxProfileApi(signal?: AbortSignal): Promise<MerchantTaxProfile | null> {
+  const res = await fetch(new URL("/compliance/tax-profile", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ profile: MerchantTaxProfile | null }>(
+    res,
+    "Failed to load tax profile"
+  );
+  return data.profile;
+}
+
+export async function saveTaxProfileApi(profile: MerchantTaxProfile): Promise<MerchantTaxProfile> {
+  const res = await fetch(new URL("/compliance/tax-profile", ORBIT_API_URL).toString(), {
+    method: "PUT",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(profile),
+  });
+  const data = await handleResponse<{ profile: MerchantTaxProfile }>(
+    res,
+    "Failed to save tax profile"
+  );
+  return data.profile;
+}
+
+export async function fetchContractorTaxRecordsApi(
+  signal?: AbortSignal
+): Promise<ContractorTaxRecord[]> {
+  const res = await fetch(new URL("/compliance/contractors", ORBIT_API_URL).toString(), {
+    method: "GET",
+    headers: merchantRequestHeaders(),
+    signal,
+  });
+  const data = await handleResponse<{ contractors?: ContractorTaxRecord[] }>(
+    res,
+    "Failed to load contractor tax records"
+  );
+  return data.contractors || [];
+}
+
+export async function saveContractorTaxRecordApi(
+  record: ContractorTaxRecord
+): Promise<ContractorTaxRecord> {
+  const res = await fetch(new URL("/compliance/contractors", ORBIT_API_URL).toString(), {
+    method: "PUT",
+    headers: merchantRequestHeaders(),
+    body: JSON.stringify(record),
+  });
+  const data = await handleResponse<{ contractor: ContractorTaxRecord }>(
+    res,
+    "Failed to save contractor tax record"
+  );
+  return data.contractor;
 }

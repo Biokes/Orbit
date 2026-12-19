@@ -37,6 +37,12 @@ import {
   downloadCsvFile,
 } from "@/lib/tax-compliance";
 import { useAuth } from "@/lib/auth-context";
+import {
+  fetchContractorTaxRecordsApi,
+  fetchTaxProfileApi,
+  saveContractorTaxRecordApi,
+  saveTaxProfileApi,
+} from "@/lib/api";
 
 // Sample settled batch disbursements for year-to-date calculation demo
 const SAMPLE_DISBURSEMENTS: SettledBatchDisbursement[] = [
@@ -139,22 +145,47 @@ export function TaxComplianceView() {
   const [activeTab, setActiveTab] = useState<"profile" | "forms" | "summary">("summary");
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Load saved data from localStorage on mount
+  // Load saved data from backend when authenticated, or localStorage in demo mode
   useEffect(() => {
-    const savedProf = loadTaxProfile(merchantId);
-    if (savedProf) {
-      setProfile(savedProf);
+    if (!user?.id) {
+      const savedProf = loadTaxProfile(merchantId);
+      if (savedProf) {
+        setProfile(savedProf);
+      }
+      const savedContractors = loadContractorTaxRecords(merchantId);
+      if (savedContractors && savedContractors.length > 0) {
+        setContractors(savedContractors);
+      }
+      return;
     }
-    const savedContractors = loadContractorTaxRecords(merchantId);
-    if (savedContractors && savedContractors.length > 0) {
-      setContractors(savedContractors);
-    }
-  }, [merchantId]);
+
+    const controller = new AbortController();
+    fetchTaxProfileApi(controller.signal)
+      .then((savedProf) => {
+        if (savedProf) setProfile(savedProf);
+      })
+      .catch(() => {});
+    fetchContractorTaxRecordsApi(controller.signal)
+      .then((savedContractors) => {
+        if (savedContractors.length > 0) setContractors(savedContractors);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [merchantId, user?.id]);
 
   // Save tax profile
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    saveTaxProfile(merchantId, profile);
+    if (user?.id) {
+      try {
+        const saved = await saveTaxProfileApi(profile);
+        setProfile(saved);
+      } catch {
+        return;
+      }
+    } else {
+      saveTaxProfile(merchantId, profile);
+    }
     setIsSavedNotice(true);
     setTimeout(() => setIsSavedNotice(false), 2500);
   };
@@ -172,7 +203,11 @@ export function TaxComplianceView() {
             taxForm: formType,
             submittedAt: formType !== "pending" ? new Date().toISOString() : null,
           };
-          saveContractorTaxRecord(merchantId, newRec);
+          if (user?.id) {
+            void saveContractorTaxRecordApi(newRec).catch(() => {});
+          } else {
+            saveContractorTaxRecord(merchantId, newRec);
+          }
           return newRec;
         }
         return c;
@@ -190,7 +225,11 @@ export function TaxComplianceView() {
             ...c,
             withholdingExempt: !c.withholdingExempt,
           };
-          saveContractorTaxRecord(merchantId, newRec);
+          if (user?.id) {
+            void saveContractorTaxRecordApi(newRec).catch(() => {});
+          } else {
+            saveContractorTaxRecord(merchantId, newRec);
+          }
           return newRec;
         }
         return c;

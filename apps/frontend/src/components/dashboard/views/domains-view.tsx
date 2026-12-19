@@ -19,6 +19,11 @@ import {
 import type { CustomDomain } from "../dashboard-types";
 import { useAuth } from "@/lib/auth-context";
 import {
+  createMerchantDomain,
+  deleteMerchantDomain,
+  fetchMerchantDomains,
+} from "@/lib/api";
+import {
   CNAME_TARGET,
   SSL_STATE_META,
   SLUG_PLAN_OPTIONS,
@@ -87,26 +92,35 @@ export function DomainsView() {
   const [slugDrafts, setSlugDrafts] = useState<Record<string, { slug: string; planId: string }>>({});
   const [slugErrors, setSlugErrors] = useState<Record<string, string>>({});
 
-  // Load persisted domains (or the seeded example) once per merchant.
+  // Load persisted domains from backend when authenticated, or demo localStorage otherwise.
   useEffect(() => {
     if (!storageKey) {
-      setDomains(SEED_DOMAINS);
+      try {
+        const raw = localStorage.getItem("orbit_domains:demo");
+        setDomains(raw ? (JSON.parse(raw) as CustomDomain[]) : SEED_DOMAINS);
+      } catch {
+        setDomains(SEED_DOMAINS);
+      }
       setLoaded(true);
       return;
     }
-    try {
-      const raw = localStorage.getItem(storageKey);
-      setDomains(raw ? (JSON.parse(raw) as CustomDomain[]) : SEED_DOMAINS);
-    } catch {
-      setDomains(SEED_DOMAINS);
-    }
-    setLoaded(true);
+
+    const controller = new AbortController();
+    fetchMerchantDomains(controller.signal)
+      .then((rows) => {
+        setDomains(rows);
+      })
+      .catch(() => {
+        setDomains([]);
+      })
+      .finally(() => setLoaded(true));
+    return () => controller.abort();
   }, [storageKey]);
 
   useEffect(() => {
-    if (!loaded || !storageKey) return;
+    if (!loaded || storageKey) return;
     try {
-      localStorage.setItem(storageKey, JSON.stringify(domains));
+      localStorage.setItem("orbit_domains:demo", JSON.stringify(domains));
     } catch {
       // storage unavailable; keep in-memory state
     }
@@ -136,7 +150,7 @@ export function DomainsView() {
     return { active, slugs };
   }, [domains]);
 
-  const handleAddDomain = (event: React.FormEvent) => {
+  const handleAddDomain = async (event: React.FormEvent) => {
     event.preventDefault();
     const error = hostnameError(newHostname);
     if (error) {
@@ -148,7 +162,17 @@ export function DomainsView() {
       setHostError("That domain is already registered.");
       return;
     }
-    setDomains((previous) => [createDomain(clean), ...previous]);
+    if (storageKey) {
+      try {
+        const created = await createMerchantDomain(clean);
+        setDomains((previous) => [created, ...previous]);
+      } catch (err) {
+        setHostError(err instanceof Error ? err.message : "Failed to register domain.");
+        return;
+      }
+    } else {
+      setDomains((previous) => [createDomain(clean), ...previous]);
+    }
     setNewHostname("");
     setHostError("");
     setShowForm(false);
@@ -160,7 +184,14 @@ export function DomainsView() {
     setTimeout(() => setCheckingId(null), 700);
   }, []);
 
-  const removeDomain = (id: string) => {
+  const removeDomain = async (id: string) => {
+    if (storageKey) {
+      try {
+        await deleteMerchantDomain(id);
+      } catch {
+        return;
+      }
+    }
     setDomains((previous) => previous.filter((domain) => domain.id !== id));
   };
 
