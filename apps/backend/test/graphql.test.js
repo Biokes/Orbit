@@ -15,6 +15,18 @@ let key, supabase, queries, walletChallenges, sessions;
 beforeEach(() => {
   key = makeApiKey({ merchantId, walletAddress: wallet.publicKey() }); queries = []; walletChallenges = []; sessions = [];
   const merchantRow = { id: merchantId, name: 'Merchant', wallet_address: wallet.publicKey(), created_at: '2026-01-01T00:00:00.000Z' };
+  const session = await request(app).get('/auth/wallet/session')
+  .set('Authorization', `Bearer ${verified.body.token}`);
+expect(session.status).toBe(200);
+expect(session.body.user.id).toBe(merchantId);
+
+const signedOut = await request(app).post('/auth/wallet/signout')
+  .set('Authorization', `Bearer ${verified.body.token}`);
+expect(signedOut.status).toBe(204);
+
+const expiredSession = await request(app).get('/auth/wallet/session')
+  .set('Authorization', `Bearer ${verified.body.token}`);
+expect(expiredSession.status).toBe(401);
   supabase = { from: vi.fn((table) => {
     const query = { table, filters: [], action: 'select', payload: null }; queries.push(query);
     const chain = {};
@@ -43,7 +55,9 @@ beforeEach(() => {
         const inserted = Array.isArray(query.payload) ? query.payload : [query.payload];
         for (const value of inserted) {
           if (table === 'wallet_auth_challenges') walletChallenges.push(value);
-          else if (table === 'merchant_sessions') sessions.push(value);
+         else if (table === 'merchant_sessions') {
+            sessions.push({ id: `wallet-session-${sessions.length + 1}`, ...value });
+          }
           else if (table === 'merchants') Object.assign(merchantRow, value);
         }
         if (table === 'merchants') return { data: [merchantRow], count: 1, error: null };
