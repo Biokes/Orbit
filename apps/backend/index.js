@@ -220,7 +220,9 @@ const apiKeyRateLimit = createRateLimiter({
 });
 app.locals.rateLimiters = { ip: ipRateLimit, apiKey: apiKeyRateLimit };
 app.locals.reputation = reputation;
-
+app.locals.paymentEventBus = createSubscriptionEventBus();
+registerWalletAuth(app, getSupabase, authenticateMerchant);
+app.locals.graphqlServer = registerGraphql(app, getSupabase, authenticateMerchant);
 app.use(ipRateLimit);
 // Keeps the raw bytes of Stripe webhooks, which are signed over the exact body (#131)
 // Signed merchant requests keep their raw body too (#364)
